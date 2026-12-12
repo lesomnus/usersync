@@ -91,7 +91,7 @@ there as `<r>@leftover`. `apply` removes it.
 
 ### 1.2 Shares
 
-`shares: [{path, to, at, until}]` on group `o` lends `<groups>/<o>/<path>` to
+`shares: [{path, to, at, until, create}]` on group `o` lends `<groups>/<o>/<path>` to
 group `to` ([#35](https://github.com/lesomnus/usersync/issues/35)):
 
 - **Where:** `<groups>/<to>/<at>`, exactly. A consumer builds this path itself
@@ -105,6 +105,14 @@ group `to` ([#35](https://github.com/lesomnus/usersync/issues/35)):
   missing directory on the way). An existing non-empty `at`, a missing `path`,
   or a symbolic link in either path is not mounted and is reported
   (`share-blocked`); the rest of the run goes on.
+- **`create: true`** ([#39](https://github.com/lesomnus/usersync/issues/39)):
+  a missing `path` is made instead (`create-share-source <o>/<path>`, before
+  the mount), and so is any missing directory on the way inside `<groups>/<o>`,
+  each `root:<o>` with the mode `o`'s own folder has (`2770`, `2775` or `2777`
+  by its `anonymous`, setgid included). A directory that exists is not chowned
+  or chmodded; a link on the way still blocks. Either pod may make it.
+- **Retried:** while a share is blocked, `watch` cycles again every minute,
+  independent of file changes, until none is.
 - **Recognised by the mount:** a read-write id-mapped mount under `<groups>` at
   least two levels deep (outside `<views>`) is a share. One no declaration
   explains is taken down at the next apply.
@@ -118,8 +126,9 @@ group `to` ([#35](https://github.com/lesomnus/usersync/issues/35)):
   id-mapped mount), and they go back up beside it.
 
 Pinned by: `internal/fsops` `TestReadShares`, `TestMountShareCommands`,
-`TestMountShare*` (real mounts, `-tags mount`); `internal/reconcile`
-`TestShareLifecycle`; `internal/roster` `TestShareValidation`.
+`TestMountShare*` (real mounts, `-tags mount`), `TestEnsureShareSource*`;
+`internal/reconcile` `TestShareLifecycle`, `TestShareCreate*`; `internal/roster`
+`TestShareValidation`; `internal/cmd` `TestShareRetrySchedule`.
 
 ## 2. SMB shares
 
@@ -175,7 +184,7 @@ is exactly as before (no `source`).
 | `groups[].all` | bool, omitted if false | a display hint that `members` is a cohort |
 | `groups[].read_all` | bool, omitted if false | a display hint that this group reads every group it reaches, and is listed in their `readers` |
 | `groups[].anonymous` | `"none"` \| `"read"` \| `"write"` | unauthenticated (web) access to the folder |
-| `groups[].shares` | `{path, to, at, until}[]`, **omitted** when the group lends nothing | the folders this group lends (1.2), in roster order, expired ones included. `path` is relative to this group's folder, `at` to `to`'s; the mount is `<groups>/<to>/<at>`. `until` is omitted when the share has no end; otherwise it is RFC 3339 with the server's offset, and it is the **first instant the share is over**: the roster's date is inclusive, so `until: 2027-03-31` prints `"2027-04-01T00:00:00+09:00"` on a server in Asia/Seoul. Treat the share as ended when now ≥ `until`. |
+| `groups[].shares` | `{path, to, at, until, create}[]`, **omitted** when the group lends nothing | the folders this group lends (1.2), in roster order, expired ones included. `path` is relative to this group's folder, `at` to `to`'s; the mount is `<groups>/<to>/<at>`. `until` is omitted when the share has no end; otherwise it is RFC 3339 with the server's offset, and it is the **first instant the share is over**: the roster's date is inclusive, so `until: 2027-03-31` prints `"2027-04-01T00:00:00+09:00"` on a server in Asia/Seoul. Treat the share as ended when now ≥ `until`. `create` is `true` when usersync makes a missing `path` (1.2), and **omitted** otherwise. |
 | `users[].name` / `uid` | string / uint32 | |
 | `users[].full_name` | string, omitted if empty | |
 | `users[].status` | `"active"` \| `"disabled"` \| `"reserved"` | |
@@ -203,6 +212,7 @@ comments are not an interface and must not be parsed.
 
 History of `schema`:
 
+- `2` (later, compatible): `groups[].shares[].create` added.
 - `2` (later, compatible): `groups[].shares` added.
 - `2`: views are only in `<views>`; the legacy location `<groups>/<reader>/<team>`
   is gone, so `views[].path` is always under `paths.views`. The shape is the

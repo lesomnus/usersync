@@ -247,6 +247,7 @@ groups:
         to: team-b            # a declared group, not team-a itself
         at: collab/proj       # <groups>/team-b/collab/proj — relative to team-b's folder
         until: 2027-03-31     # optional: the last day, inclusive, in the server's time zone
+        create: true          # optional: make <groups>/team-a/proj if it does not exist
   - name: team-b
     gid: 10002
 ```
@@ -271,6 +272,21 @@ share each cost one mount operation, whatever the folder holds.
   files — and is reported as `share-blocked` (a notice, not a failure), as is a
   `path` that does not exist. A symbolic link anywhere in either path also
   blocks the share: mount(8) follows links, and both trees are written by people.
+- **`create: true`** (default false, usersync#39) makes a missing `path` instead
+  of blocking on it: the folder, and any missing directory on the way inside
+  team-a's folder, is made as team-a's team folder is — `root:team-a`, the mode
+  that group's folder has (`2770`, or `2775`/`2777` when team-a is
+  `anonymous`), setgid included — and then mounted as usual. `plan` shows it as
+  `create-share-source team-a/proj` before the `mount-share`. A directory that
+  already exists is never chowned or chmodded, nothing is walked, and a link on
+  the way still blocks it. Both pods may make it (`--nss-only` too); a `mkdir`
+  that finds it already made takes it as it is. team-a's own folder is not made
+  this way: it is the group folder.
+- **Blocked shares are retried:** while any share is left blocked (a missing
+  `path` without `create`, a non-empty `at`, a link), `watch` runs its cycle
+  again every minute, apart from file changes, until none is — so a folder made
+  or files moved by hand are picked up without a restart. Never more often than
+  that: every cycle pushes the next retry a minute past itself.
 - **Ending it** — `until` passing, or the entry leaving the roster — is a lazy
   unmount (`umount -l`): new lookups stop at once, SMB's included, and a file
   already open keeps working until closed. The (empty) mountpoint stays. `watch`
@@ -297,9 +313,10 @@ share each cost one mount operation, whatever the folder holds.
   The view does not contain the share: lent to a team is not lent to its readers.
 - Shares are **git-only**. The live overlay refuses the key.
 
-`plan` shows `mount-share` / `unmount-share` / `share-blocked`, `explain` lists
-what a group lends and is lent and whether each is mounted here, and `roster`
-prints `shares` with `until` resolved to the instant it ends
+`plan` shows `create-share-source` / `mount-share` / `unmount-share` /
+`share-blocked`, `explain` lists what a group lends and is lent and whether each
+is mounted here, and `roster` prints `shares` with `until` resolved to the
+instant it ends (and `"create": true` when set)
 ([docs/interface.md](./docs/interface.md)).
 
 ### Editing membership from a program

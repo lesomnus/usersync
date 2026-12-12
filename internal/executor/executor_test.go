@@ -114,6 +114,20 @@ func (f fakeFS) EnsureReaderViews(l fsops.ViewLayout, team string, teamGID uint3
 	return nil
 }
 
+func (f fakeFS) ReadShares(fsops.ViewLayout, []fsops.Share) (map[string]fsops.ShareProbe, error) {
+	return nil, nil
+}
+
+func (f fakeFS) MountShare(l fsops.ViewLayout, s fsops.Share) error {
+	*f.log = append(*f.log, fmt.Sprintf("MountShare(%s,%s:%d,%s:%d)", s.Source(l.Groups), s.Owner, s.OwnerGID, s.Point(l.Groups), s.ToGID))
+	return nil
+}
+
+func (f fakeFS) UnmountShare(l fsops.ViewLayout, key string) error {
+	*f.log = append(*f.log, fmt.Sprintf("UnmountShare(%s,%s)", l.Groups, key))
+	return nil
+}
+
 func newDeps(log *[]string) Deps {
 	return Deps{
 		Provider:   fakeProvider{log: log},
@@ -328,4 +342,30 @@ func TestCollectFiltersToManaged(t *testing.T) {
 func (f fakeProvider) SetGroupAdmins(_ context.Context, group string, admins []string) error {
 	*f.log = append(*f.log, fmt.Sprintf("SetGroupAdmins(%s,%v)", group, admins))
 	return nil
+}
+
+// Shares are mounts, so the web pod (PosixOnly) makes its own exactly as the SMB
+// pod does; a blocked share is a notice and runs nothing.
+func TestShareActionsRunInBothPods(t *testing.T) {
+	share := fsops.Share{Owner: "team-a", OwnerGID: 10001, Path: "proj", To: "team-b", ToGID: 10002, At: "collab/proj"}
+	acts := []reconcile.Action{
+		{Kind: reconcile.UnmountShare, Name: "team-c/old", GID: 10003},
+		{Kind: reconcile.MountShare, Name: share.Key(), GID: 10002, Share: &share},
+		{Kind: reconcile.ShareBlocked, Name: "team-c/x", GID: 10003, Reason: "not empty"},
+	}
+	want := []string{
+		"UnmountShare(/research/groups,team-c/old)",
+		"MountShare(/research/groups/team-a/proj,team-a:10001,/research/groups/team-b/collab/proj:10002)",
+	}
+	for _, posixOnly := range []bool{false, true} {
+		var log []string
+		d := newDeps(&log)
+		d.PosixOnly = posixOnly
+		if _, err := d.Apply(context.Background(), acts); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(log, "\n") != strings.Join(want, "\n") {
+			t.Errorf("posixOnly=%v:\n got %v\nwant %v", posixOnly, log, want)
+		}
+	}
 }

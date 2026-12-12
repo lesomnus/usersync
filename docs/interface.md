@@ -41,14 +41,16 @@ and not contain either.
 | `<views>` | the view namespace | `root:root` | `0711` |
 | `<views>/<reader>` | the directory a reader group's views live in (1.1) | `root:<reader>` | `0750` |
 | `<views>/<reader>/<team>` | a reader group's read-only **view** of `<team>` (1.1) | as `<team>`, seen through the mapping | as `<team>`, read-only |
+| `<groups>/<to>/<at>` | a folder **lent** to `<to>` by another group, `<groups>/<owner>/<path>` (1.2) | as the lent folder, seen through the mapping | as the lent folder, read-write; the mountpoint underneath is `2770 root:<to>` |
 
 - Team folders carry the setgid bit, so what is created inside takes the team's
   group. Files are meant to be `0660` (`0664`/`0666` with anonymous access);
   usersync sets this through the SMB masks (section 2), not by walking the tree.
 - usersync never walks a team's tree to set permissions. Granting or revoking a
-  reader costs one mount, whatever the folder holds.
+  reader, or lending a folder or taking it back, costs one mount, whatever the
+  folder holds.
 
-Pinned by: `internal/fsops` (`TestViewPath`, `TestSplitViewPath`), `internal/smbconf`.
+Pinned by: `internal/fsops` (`TestViewPath`, `TestSplitViewPath`, `TestShareKeyOf`), `internal/smbconf`.
 
 ### 1.1 Reader views
 
@@ -86,6 +88,38 @@ a reader of `t` who is not a member of `t`. It takes the view's path from
 
 `explain` and `plan` report a mountpoint whose view is gone but which is still
 there as `<r>@leftover`. `apply` removes it.
+
+### 1.2 Shares
+
+`shares: [{path, to, at, until}]` on group `o` lends `<groups>/<o>/<path>` to
+group `to` ([#35](https://github.com/lesomnus/usersync/issues/35)):
+
+- **Where:** `<groups>/<to>/<at>`, exactly. A consumer builds this path itself
+  from `roster`'s `shares` (section 3); usersync will not move it.
+- **What:** the reader view's mount without `ro`, of the subfolder:
+  `mount --rbind -o X-mount.idmap=… <groups>/<o>/<path> <groups>/<to>/<at>`.
+  `o`'s gid appears as `to`'s, every other uid and gid as itself, and `to`'s own
+  gid is not a source. `to`'s members read and write by the group bits; what
+  they create is stored with `o`'s gid.
+- **The mountpoint** is created if missing, `2770 root:<to>` (and so is any
+  missing directory on the way). An existing non-empty `at`, a missing `path`,
+  or a symbolic link in either path is not mounted and is reported
+  (`share-blocked`); the rest of the run goes on.
+- **Recognised by the mount:** a read-write id-mapped mount under `<groups>` at
+  least two levels deep (outside `<views>`) is a share. One no declaration
+  explains is taken down at the next apply.
+- **Ending:** when `until` has passed (now ≥ the instant `roster` prints) or the
+  entry is removed, `umount -l`. The mountpoint stays, empty. `watch` cycles at
+  the earliest coming `until`.
+- **Per mount namespace**, like views: every pod that serves data makes its own
+  (`apply`/`watch`, with or without `--nss-only`).
+- A team's readers do not see the shares it receives: the view of `to` is made
+  with its shares down (the kernel will not id-map a tree that holds an
+  id-mapped mount), and they go back up beside it.
+
+Pinned by: `internal/fsops` `TestReadShares`, `TestMountShareCommands`,
+`TestMountShare*` (real mounts, `-tags mount`); `internal/reconcile`
+`TestShareLifecycle`; `internal/roster` `TestShareValidation`.
 
 ## 2. SMB shares
 
@@ -141,6 +175,7 @@ is exactly as before (no `source`).
 | `groups[].all` | bool, omitted if false | a display hint that `members` is a cohort |
 | `groups[].read_all` | bool, omitted if false | a display hint that this group reads every group it reaches, and is listed in their `readers` |
 | `groups[].anonymous` | `"none"` \| `"read"` \| `"write"` | unauthenticated (web) access to the folder |
+| `groups[].shares` | `{path, to, at, until}[]`, **omitted** when the group lends nothing | the folders this group lends (1.2), in roster order, expired ones included. `path` is relative to this group's folder, `at` to `to`'s; the mount is `<groups>/<to>/<at>`. `until` is omitted when the share has no end; otherwise it is RFC 3339 with the server's offset, and it is the **first instant the share is over**: the roster's date is inclusive, so `until: 2027-03-31` prints `"2027-04-01T00:00:00+09:00"` on a server in Asia/Seoul. Treat the share as ended when now ≥ `until`. |
 | `users[].name` / `uid` | string / uint32 | |
 | `users[].full_name` | string, omitted if empty | |
 | `users[].status` | `"active"` \| `"disabled"` \| `"reserved"` | |
@@ -154,12 +189,12 @@ is exactly as before (no `source`).
 | `source.issues` | `{kind, group, field, name, detail}[]` | overlay entries **not** applied. `kind` is `dangling`, `redundant` or `invalid`; `field` is `members`, `owners`, `readers` or `status`; `group` is omitted for a user entry, whose `name` is the user. `detail` is prose. |
 
 Also guaranteed: groups and users come out in roster order, and list fields are
-`[]`, never `null`. Only entries this installation manages are printed
+`[]`, never `null` — except `shares`, which is absent rather than empty. Only entries this installation manages are printed
 (out-of-range ids are skipped with a warning on stderr).
 
 Pinned by: `internal/integration` `TestInterfaceRosterOutput`, byte for byte;
 `TestInterfaceRosterWithOverlay` and `internal/cmd` `TestRosterView*` for the
-overlay fields.
+overlay fields and `shares` (`TestRosterViewShares`).
 
 `roster --annotated` prints the same effective roster as YAML for a person, each
 entry commented with its origin (`# git`, `# live · <by> · <at>`) and each git
@@ -168,6 +203,7 @@ comments are not an interface and must not be parsed.
 
 History of `schema`:
 
+- `2` (later, compatible): `groups[].shares` added.
 - `2`: views are only in `<views>`; the legacy location `<groups>/<reader>/<team>`
   is gone, so `views[].path` is always under `paths.views`. The shape is the
   same as `1`.
@@ -196,10 +232,13 @@ strictly, so an unknown key makes the whole file unreadable):
   wins and the addition is reported `invalid`.
 - Absent file: no overlay, generation 0. Present but unreadable or empty: an
   error, never "no overlay".
+- There is no `shares` key. Shares are git-only, and a file carrying one is
+  unreadable like any other unknown key.
 
 Merge rules (what is applied, what is reported) are in the
 [README](../README.md#live-overlay-overlay). Pinned by: `internal/roster`
-`TestMergeRules`, `TestMergeRemovalsFirst`, `TestLoadOverlayRejectsWhatIsNotAccess`.
+`TestMergeRules`, `TestMergeRemovalsFirst`, `TestLoadOverlayRejectsWhatIsNotAccess`,
+`TestOverlayRefusesShares`.
 
 ### `usersync watch --status-dir <dir> --status-name <name>`
 

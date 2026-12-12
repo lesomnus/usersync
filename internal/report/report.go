@@ -152,16 +152,16 @@ type jsonResult struct {
 func glyph(k reconcile.Kind) string {
 	switch k {
 	case reconcile.CreateGroup, reconcile.CreateUser, reconcile.CreateUserDisabled,
-		reconcile.AddSmb, reconcile.EnableUser, reconcile.EnsureHome:
+		reconcile.AddSmb, reconcile.EnableUser, reconcile.EnsureHome, reconcile.MountShare:
 		return "+"
 	case reconcile.UpdateUserGroups, reconcile.SetGroupAdmins, reconcile.SetGroupReaders,
 		reconcile.SetUserQuota:
 		return "~"
-	case reconcile.DisableUser, reconcile.ClearUserQuota:
+	case reconcile.DisableUser, reconcile.ClearUserQuota, reconcile.UnmountShare:
 		return "-"
 	case reconcile.RefuseGroup, reconcile.RefuseUser:
 		return "!"
-	case reconcile.OrphanGroup, reconcile.OrphanUser, reconcile.ReservedPresent:
+	case reconcile.OrphanGroup, reconcile.OrphanUser, reconcile.ReservedPresent, reconcile.ShareBlocked:
 		return "·"
 	default:
 		return "?"
@@ -172,18 +172,29 @@ func glyph(k reconcile.Kind) string {
 func isGroupKind(k reconcile.Kind) bool {
 	switch k {
 	case reconcile.CreateGroup, reconcile.RefuseGroup, reconcile.OrphanGroup,
-		reconcile.SetGroupAdmins, reconcile.SetGroupReaders:
+		reconcile.SetGroupAdmins, reconcile.SetGroupReaders,
+		reconcile.MountShare, reconcile.UnmountShare, reconcile.ShareBlocked:
 		return true
 	default:
 		return false
 	}
 }
 
+func isShareKind(k reconcile.Kind) bool {
+	return k == reconcile.MountShare || k == reconcile.UnmountShare || k == reconcile.ShareBlocked
+}
+
 // details renders the trailing "uid=…/gid=… groups=[…] (reason)" fragment for
 // an action line, with a single leading space (empty fields are omitted).
 func details(a reconcile.Action) string {
 	var parts []string
-	if isGroupKind(a.Kind) {
+	if isShareKind(a.Kind) {
+		// Name is the mountpoint, <to>/<at>; the gid is the receiver's, and is
+		// unknown for a mount no declaration explains.
+		if a.GID != 0 {
+			parts = append(parts, fmt.Sprintf("gid=%d", a.GID))
+		}
+	} else if isGroupKind(a.Kind) {
 		parts = append(parts, fmt.Sprintf("gid=%d", a.GID))
 	} else {
 		parts = append(parts, fmt.Sprintf("uid=%d", a.UID))
@@ -201,11 +212,13 @@ func details(a reconcile.Action) string {
 	if a.Kind == reconcile.SetUserQuota {
 		parts = append(parts, fmt.Sprintf("quota=%d", a.QuotaBytes))
 	}
-	s := " " + strings.Join(parts, " ")
 	if a.Reason != "" {
-		s += " (" + a.Reason + ")"
+		parts = append(parts, "("+a.Reason+")")
 	}
-	return s
+	if len(parts) == 0 {
+		return ""
+	}
+	return " " + strings.Join(parts, " ")
 }
 
 // summaryLine renders "Summary: k=v k=v" with keys sorted for determinism.

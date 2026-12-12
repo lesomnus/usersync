@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"sort"
+	"time"
 
 	"github.com/lesomnus/usersync/internal/fsops"
 	"github.com/lesomnus/usersync/internal/roster"
@@ -160,8 +161,36 @@ type groupView struct {
 	// "write". darak reads this to decide which folders to show anonymous
 	// visitors and whether the anonymous helper may write.
 	Anonymous string `json:"anonymous"`
+	// Shares are the folders this group lends (usersync#35), absent when none.
+	Shares []shareView `json:"shares,omitempty"`
 	// Live is the overlay's part in this group's lists, when it has one.
 	Live *liveView `json:"live,omitempty"`
+}
+
+// shareView is one folder a group lends. darak finds the mount itself, as
+// <groups>/<to>/<at>, and treats the share as over once now >= until — so the
+// day the roster names is resolved HERE, once, into the instant it ends
+// (roster.Date.End, in the server's zone), and not again by every reader.
+type shareView struct {
+	Path string `json:"path"`
+	To   string `json:"to"`
+	At   string `json:"at"`
+	// Until is the first instant the share is over (RFC 3339, with the
+	// server's offset): the start of the day AFTER the roster's inclusive date.
+	// Absent when the share has no end.
+	Until string `json:"until,omitempty"`
+}
+
+func newShareViews(shares []roster.Share) []shareView {
+	var out []shareView
+	for _, s := range shares {
+		v := shareView{Path: s.Path, To: s.To, At: s.At}
+		if s.Until != nil {
+			v.Until = s.Until.End(time.Local).Format(time.RFC3339)
+		}
+		out = append(out, v)
+	}
+	return out
 }
 
 type userView struct {
@@ -202,6 +231,7 @@ func newRosterView(e *effective, homeBase string, l fsops.ViewLayout) rosterView
 			Anonymous: g.Anonymous.String(),
 			All:       g.All.IsSet(),
 			ReadAll:   g.ReadAll,
+			Shares:    newShareViews(g.Shares),
 			Live:      newLiveView(e.Merged.Live[g.Name]),
 		})
 	}

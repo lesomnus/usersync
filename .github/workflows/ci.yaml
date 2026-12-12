@@ -88,10 +88,11 @@ jobs:
               go test -tags integration -v ./internal/integration/
             '
 
-  # Real id-mapped mounts (internal/fsops, `-tags mount`): the views are made
-  # by the kernel, so unit tests cannot pin them. The binary runs as root in a
-  # privileged container on the runner's kernel. Scratch is tmpfs because the
-  # container's own /tmp is overlayfs, which refuses id-mapped mounts (EINVAL).
+  # Real id-mapped mounts (internal/fsops, `-tags mount`): the views and the
+  # read-write shares are made by the kernel, so unit tests cannot pin them.
+  # The binary runs as root in a privileged container on the runner's kernel.
+  # Scratch is tmpfs because the container's own /tmp is overlayfs, which
+  # refuses id-mapped mounts (EINVAL).
   mount:
     runs-on: ubuntu-latest
     steps:

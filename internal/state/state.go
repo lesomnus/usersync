@@ -4,6 +4,8 @@
 // by the reconciler and reports without import cycles.
 package state
 
+import "time"
+
 // User is an actual unix user account within the managed range.
 type User struct {
 	Name        string
@@ -57,6 +59,19 @@ type Group struct {
 	ReaderViewsKnown bool
 }
 
+// Share is the mount state of one share (usersync#35), keyed in State.Shares by
+// its mountpoint relative to the group root, "<to>/<at>".
+type Share struct {
+	// Mounted: a share mount (read-write, id-mapped) is on the mountpoint.
+	Mounted bool
+	// Correct: it is the declared share — the declared folder, through the
+	// declared mapping. Only meaningful for a declared share.
+	Correct bool
+	// Blocked is why the declared share cannot be mounted now ("" if it can):
+	// its folder is missing, the mountpoint is not empty, a link is in the way.
+	Blocked string
+}
+
 // Smb is an actual SMB (tdbsam) account and whether it is enabled.
 type Smb struct {
 	Name    string
@@ -81,6 +96,20 @@ type State struct {
 	// with no quota backend (or one that is down) declared quotas are simply not
 	// acted on rather than churned.
 	QuotaEnforced bool
+
+	// Shares is every declared share's mount state, and every share mount found
+	// that no declaration explains (Mounted, not Correct) — which is how a share
+	// taken out of the roster, or out while nothing ran, is found again.
+	// SharesKnown separates "none mounted" from "the mount table could not be
+	// read", as ReaderViewsKnown does.
+	Shares      map[string]Share
+	SharesKnown bool
+
+	// Now is when this state was observed. A share's `until` is compared with
+	// it, which keeps the reconciler a function of its inputs: the clock is one
+	// more thing collected, not something it reads. The zero value is before
+	// every date, so a State built without it expires nothing.
+	Now time.Time
 }
 
 // New returns an empty State with initialized maps.
@@ -91,5 +120,6 @@ func New() *State {
 		Smb:       map[string]Smb{},
 		AllUsers:  map[string]uint32{},
 		AllGroups: map[string]uint32{},
+		Shares:    map[string]Share{},
 	}
 }

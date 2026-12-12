@@ -1,5 +1,6 @@
 // Package fsops performs the filesystem side of provisioning (home and group
-// folders, and the read-only views that carry reader groups). These operations
+// folders, the read-only views that carry reader groups, and the read-write
+// shares that lend a subfolder to another group). These operations
 // are backend-invariant (the same on any Linux), so they are kept out of the
 // account-backend abstraction. The FS interface lets the executor be unit-tested
 // without a real (root-requiring) filesystem.
@@ -32,6 +33,15 @@ type FS interface {
 	// EnsureReaderViews makes readers exactly the groups holding a read-only
 	// view of the team's folder.
 	EnsureReaderViews(l ViewLayout, team string, teamGID uint32, readers []ReaderGroup) error
+
+	// ReadShares reports, for each declared share and for every share mount
+	// found under the group root, whether it is mounted and whether it can be
+	// (share.go). Keys are ShareKey: "<to>/<at>".
+	ReadShares(l ViewLayout, want []Share) (map[string]ShareProbe, error)
+	// MountShare makes one share mounted as declared, or leaves it if it is.
+	MountShare(l ViewLayout, s Share) error
+	// UnmountShare takes down the share mount at <groups>/<key>, lazily.
+	UnmountShare(l ViewLayout, key string) error
 }
 
 // OS is the real filesystem implementation.
@@ -91,8 +101,10 @@ func (OS) EnsureHomeDir(path string, uid, gid uint32) error {
 // mount(8) is shelled out rather than reimplemented (view.go): the tools are the
 // same ones an operator reaches for to check the result by hand, so what
 // usersync does and what they show are produced by one implementation.
-
-func run(name string, args ...string) (string, error) {
+//
+// A variable so the commands a mount or unmount runs can be asserted without
+// root (share_test.go).
+var run = func(name string, args ...string) (string, error) {
 	out, err := exec.Command(name, args...).CombinedOutput()
 	return string(out), err
 }

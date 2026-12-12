@@ -15,13 +15,15 @@ import (
 // SetGroupReaders is kept, and it is the one kind whose place here has to be
 // argued: a reader view is a mount, and a mount exists only in the namespace
 // that made it. The SMB server cannot make this pod's views, so leaving it out
-// would mean readers can see the folder over SMB and not over the web.
+// would mean readers can see the folder over SMB and not over the web. Share
+// mounts (usersync#35) are kept for the same reason.
 func TestNSSOnlyActionsKeepsPosixDropsShared(t *testing.T) {
 	kept := []reconcile.Kind{
 		reconcile.CreateGroup, reconcile.SetGroupAdmins, reconcile.SetGroupReaders,
 		reconcile.CreateUser, reconcile.CreateUserDisabled, reconcile.UpdateUserGroups,
 		reconcile.RefuseGroup, reconcile.OrphanGroup,
 		reconcile.RefuseUser, reconcile.OrphanUser, reconcile.ReservedPresent,
+		reconcile.MountShare, reconcile.UnmountShare, reconcile.ShareBlocked,
 	}
 	dropped := []reconcile.Kind{
 		reconcile.AddSmb, reconcile.EnableUser,

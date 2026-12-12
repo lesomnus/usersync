@@ -227,6 +227,9 @@ func (ro *Roster) Validate(cls *idrange.Classifier, policy Policy) ([]Skipped, e
 		}
 	}
 
+	// Shares lend a subdirectory to another declared group (share.go).
+	errs = append(errs, validateShares(ro, groupByName)...)
+
 	// Members name users this roster declares. A member who is not would be pushed
 	// into usermod -G for a name the system cannot resolve — so a name that does
 	// not exist is a refusal to load, exactly as an undeclared owner is. An `all`

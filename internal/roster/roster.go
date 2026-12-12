@@ -339,6 +339,10 @@ type Group struct {
 	// that must not be read by everything that reads everything: a test fixture
 	// whose access is the thing under test, say.
 	ReadAllExempt bool `yaml:"read_all_exempt,omitempty"`
+
+	// Shares lend subdirectories of this group's folder to other groups,
+	// read-write, by an id-mapped mount — see Share (usersync#35).
+	Shares []Share `yaml:"shares,omitempty"`
 }
 
 // readAllReaches reports whether read_all group r reads g without being named.

@@ -1,7 +1,10 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -71,37 +74,102 @@ func jsonRequested(cmd *xli.Command) bool {
 	return v
 }
 
-// loadRoster opens, strictly decodes, and validates the roster against the
-// classifier and out-of-scope policy.
-func loadRoster(cmd *xli.Command, c *config.Config, cls *idrange.Classifier) (*roster.Roster, []roster.Skipped, error) {
-	path := "roster.yaml"
-	if p, ok := flg.Get[string](cmd, "roster"); ok && p != "" {
-		path = p
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, nil, z.Err(err, "open roster %q", path)
-	}
-	defer f.Close()
+// effective is the roster every command acts on, and where it came from.
+type effective struct {
+	// Roster is the effective roster narrowed to the entries this installation
+	// manages: what reconcile, shares and the roster print work from.
+	Roster  *roster.Roster
+	Skipped []roster.Skipped
+	// RosterSHA256 is the hex sha256 of roster.yaml as read, so a consumer can
+	// tell which git revision it is looking at without trusting an mtime.
+	RosterSHA256 string
+	// Overlay is true when usersync.yaml configures an overlay (whether or not
+	// the file exists yet).
+	Overlay bool
+	// Merged is the overlay's provenance: generation, what it applied, issues.
+	// Always set; generation 0 and empty without an overlay.
+	Merged *roster.Merged
+}
 
-	ro, err := roster.Load(f)
-	if err != nil {
-		return nil, nil, z.Err(err, "load roster %q", path)
-	}
-	policy, err := c.Policy()
+// loadRoster opens, strictly decodes, and validates the roster against the
+// classifier and out-of-scope policy, applies the live overlay, and narrows to
+// the managed entries. Overlay issues are printed as warnings: they are entries
+// that were not applied, which an operator reading the log should see.
+func loadRoster(cmd *xli.Command, c *config.Config, cls *idrange.Classifier) (*roster.Roster, []roster.Skipped, error) {
+	e, err := loadEffective(cmd, c, cls)
 	if err != nil {
 		return nil, nil, err
 	}
+	warnOverlay(cmd, e)
+	return e.Roster, e.Skipped, nil
+}
+
+// loadEffective is loadRoster with the provenance kept.
+//
+// The git roster is loaded and validated exactly as it always was, and a
+// failure there is fatal as it always was. The overlay is then merged over it
+// (roster.Merge), each addition held to the same validation a git edit is.
+//
+// An overlay that is configured but cannot be read is an ERROR, not "no
+// overlay". Falling back to the git roster alone would lift every revocation the
+// overlay carries — the urgent ones it exists for — so a command refuses and
+// `watch` keeps serving the last state it applied. A file that does not exist is
+// different: that is the state before the first write, and means no overlay.
+func loadEffective(cmd *xli.Command, c *config.Config, cls *idrange.Classifier) (*effective, error) {
+	path := rosterFilePath(cmd)
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return nil, z.Err(err, "open roster %q", path)
+	}
+	sum := sha256.Sum256(src)
+
+	ro, err := roster.Load(bytes.NewReader(src))
+	if err != nil {
+		return nil, z.Err(err, "load roster %q", path)
+	}
+	policy, err := c.Policy()
+	if err != nil {
+		return nil, err
+	}
 	skipped, err := ro.Validate(cls, policy)
 	if err != nil {
-		return nil, nil, z.Err(err, "validate roster %q", path)
+		return nil, z.Err(err, "validate roster %q", path)
 	}
 	if err := checkViews(ro, c); err != nil {
-		return nil, nil, z.Err(err, "validate roster %q", path)
+		return nil, z.Err(err, "validate roster %q", path)
 	}
+
+	var ov *roster.Overlay
+	if c.Overlay != "" {
+		ov, err = roster.ReadOverlayFile(c.Overlay)
+		if err != nil {
+			return nil, z.Err(err, "read overlay %q (not falling back to the roster alone, which would lift its revocations)", c.Overlay)
+		}
+	}
+	merged := roster.Merge(ro, ov, func(eff *roster.Roster) error {
+		if _, err := eff.Validate(cls, policy); err != nil {
+			return err
+		}
+		return checkViews(eff, c)
+	})
+
 	// Narrowed explicitly. Validate no longer does it as a side effect, so a
 	// caller that wants the whole declaration (to write it back) can have it.
-	return ro.Managed(cls), skipped, nil
+	return &effective{
+		Roster:       merged.Roster.Managed(cls),
+		Skipped:      skipped,
+		RosterSHA256: hex.EncodeToString(sum[:]),
+		Overlay:      c.Overlay != "",
+		Merged:       merged,
+	}, nil
+}
+
+// warnOverlay prints the overlay entries that were not applied.
+func warnOverlay(cmd *xli.Command, e *effective) {
+	w := errW(cmd)
+	for _, i := range e.Merged.Issues {
+		fmt.Fprintf(w, "warning: overlay entry not applied: %s\n", i)
+	}
 }
 
 // backends builds the provider and samba backends over the given runner.

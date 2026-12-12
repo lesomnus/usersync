@@ -297,3 +297,89 @@ users:
 		t.Errorf("no [audit.read] (exit %d):\n%s%s", s.code, s.stdout, s.stderr)
 	}
 }
+
+// With an overlay configured, `roster` prints the effective roster and says
+// where it came from. Without the overlay file, it is the roster as before plus
+// `source` at generation 0. An overlay that does not parse is a refusal, never
+// "the roster alone": that would lift the overlay's revocations.
+func TestInterfaceRosterWithOverlay(t *testing.T) {
+	bin, dir := binary(t), interfaceFixture(t)
+	write := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("usersync.yaml", "paths: { home: /srv/data/homes, groups: /srv/data/teams, views: /srv/data/views }\nmode: manage\nprovider: shadow-utils\noverlay: roster.live.json\n")
+
+	type out struct {
+		Groups []struct {
+			Name    string   `json:"name"`
+			Members []string `json:"members"`
+			Live    *struct {
+				Members struct{ Added, Removed []string } `json:"members"`
+			} `json:"live"`
+		} `json:"groups"`
+		Users []struct {
+			Name         string `json:"name"`
+			Status       string `json:"status"`
+			StatusOrigin string `json:"status_origin"`
+		} `json:"users"`
+		Source *struct {
+			RosterSHA256      string            `json:"roster_sha256"`
+			OverlayGeneration uint64            `json:"overlay_generation"`
+			Issues            []json.RawMessage `json:"issues"`
+		} `json:"source"`
+	}
+	read := func() out {
+		t.Helper()
+		r := runCLI(t, bin, dir, "roster")
+		if r.code != 0 {
+			t.Fatalf("roster exited %d\nstderr: %s", r.code, r.stderr)
+		}
+		var o out
+		if err := json.Unmarshal([]byte(r.stdout), &o); err != nil {
+			t.Fatalf("not JSON: %v\n%s", err, r.stdout)
+		}
+		return o
+	}
+
+	// No file yet: generation 0, nothing live.
+	o := read()
+	if o.Source == nil || o.Source.OverlayGeneration != 0 || len(o.Source.RosterSHA256) != 64 || o.Source.Issues == nil {
+		t.Fatalf("source = %+v", o.Source)
+	}
+	if o.Groups[0].Live != nil {
+		t.Errorf("live without an overlay: %+v", o.Groups[0].Live)
+	}
+
+	write("roster.live.json", `{"generation": 42,
+  "groups": [{"name": "team-a", "members": [{"name": "jlee", "op": "remove", "by": "root", "at": "2026-12-12T15:00:00+09:00"}]}],
+  "users": [{"name": "skim", "status": "disabled", "by": "root"}]}`)
+	o = read()
+	if o.Source.OverlayGeneration != 42 || len(o.Source.Issues) != 0 {
+		t.Errorf("source = %+v", o.Source)
+	}
+	if g := o.Groups[0]; !reflect.DeepEqual(g.Members, []string{"skim"}) || g.Live == nil || !reflect.DeepEqual(g.Live.Members.Removed, []string{"jlee"}) {
+		t.Errorf("team-a = %+v", g)
+	}
+	if u := o.Users[0]; u.Status != "disabled" || u.StatusOrigin != "live" {
+		t.Errorf("skim = %+v", u)
+	}
+	// `everyone` is all: default; skim disabled by the overlay leaves the cohort.
+	if g := o.Groups[2]; len(g.Members) != 0 {
+		t.Errorf("everyone = %v", g.Members)
+	}
+
+	a := runCLI(t, bin, dir, "roster", "--annotated")
+	if a.code != 0 || !strings.Contains(a.stdout, "# - jlee") || !strings.Contains(a.stdout, "overlay generation 42") {
+		t.Errorf("roster --annotated exited %d:\n%s%s", a.code, a.stdout, a.stderr)
+	}
+
+	write("roster.live.json", `{"generation": 43, "groups": [`)
+	for _, cmd := range []string{"roster", "plan", "shares", "explain"} {
+		if r := runCLI(t, bin, dir, cmd); r.code == 0 || !strings.Contains(r.stderr, "overlay") {
+			t.Errorf("%s with an unreadable overlay exited %d\n%s", cmd, r.code, r.stderr)
+		}
+	}
+}

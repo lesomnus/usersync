@@ -92,6 +92,14 @@ type Config struct {
 
 	Quota QuotaConfig `yaml:"quota"`
 
+	// Overlay is the path of the live overlay (usersync#36): access changes
+	// written by darak, applied over roster.yaml by every command that reads the
+	// roster. Unset, or set to a file that does not exist yet, is no overlay —
+	// the roster alone, exactly as before. A relative path is relative to the
+	// working directory, as roster.yaml is. See roster.Merge for what the
+	// overlay may and may not change.
+	Overlay string `yaml:"overlay,omitempty"`
+
 	Otel OtelConfig `yaml:"otel"`
 }
 
@@ -236,6 +244,9 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("paths.views (%s) must be outside %s (%s), and not contain it", v, p.name, other)
 			}
 		}
+	}
+	if strings.IndexFunc(c.Overlay, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return fmt.Errorf("overlay must not contain control/newline characters")
 	}
 	if c.LegacyViews != nil && *c.LegacyViews {
 		return fmt.Errorf("legacy_views: true is no longer supported — views are only in paths.views (usersync#13); upgrade through a release with legacy_views: false, then remove the key")

@@ -3,11 +3,13 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"sort"
 
 	"github.com/lesomnus/usersync/internal/fsops"
 	"github.com/lesomnus/usersync/internal/roster"
 	"github.com/lesomnus/xli"
+	"github.com/lesomnus/xli/flg"
 )
 
 // `usersync roster` prints the DECLARATION, where `export` prints what the
@@ -30,7 +32,9 @@ func NewCmdRoster() *xli.Command {
 		Brief: "print the declared roster (not the system state — see `export`)",
 		Synop: "Loads and validates roster.yaml and prints the entries this installation manages. Unlike `export`, which scans the system, this is the declaration as written — what an operator committed, which is what an authorization decision should rest on.",
 
-		Flags: rosterFlags(),
+		Flags: append(rosterFlags(),
+			&flg.Switch{Name: "annotated", Brief: "print the effective roster as YAML, each entry commented with where it came from (git or the live overlay)"},
+		),
 
 		Handler: xli.OnRun(func(ctx context.Context, cmd *xli.Command, next xli.Next) error {
 			c := use_config.Must(ctx)
@@ -39,15 +43,24 @@ func NewCmdRoster() *xli.Command {
 			}
 			cls := c.Classifier()
 
-			ro, skipped, err := loadRoster(cmd, c, cls)
+			// With a live overlay configured this is the EFFECTIVE roster — git
+			// with the overlay applied — because that is what the server enforces,
+			// and an authorization decision resting on git alone would honour a
+			// grant the overlay has already revoked. `source` and the `live` /
+			// `status_origin` fields say which parts came from where.
+			e, err := loadEffective(cmd, c, cls)
 			if err != nil {
 				return err
 			}
-			warnSkipped(cmd, skipped)
+			warnSkipped(cmd, e.Skipped)
 
+			if annotated, _ := flg.Get[bool](cmd, "annotated"); annotated {
+				_, err := io.WriteString(cmd, renderAnnotated(e))
+				return err
+			}
 			enc := json.NewEncoder(cmd)
 			enc.SetIndent("", "  ")
-			return enc.Encode(newRosterView(ro, c.Paths.Home, c.ViewLayout()))
+			return enc.Encode(newRosterView(e, c.Paths.Home, c.ViewLayout()))
 		}),
 	}
 }
@@ -71,6 +84,42 @@ type rosterView struct {
 	Paths  pathsView   `json:"paths"`
 	Groups []groupView `json:"groups"`
 	Users  []userView  `json:"users"`
+	// Source is present when an overlay is configured (usersync#36): what this
+	// effective roster was built from, so a consumer can tell when its own write
+	// has been taken in.
+	Source *sourceView `json:"source,omitempty"`
+}
+
+type sourceView struct {
+	// RosterSHA256 is the hex sha256 of roster.yaml as read.
+	RosterSHA256 string `json:"roster_sha256"`
+	// OverlayGeneration is the overlay's generation; 0 when the file does not
+	// exist yet.
+	OverlayGeneration uint64 `json:"overlay_generation"`
+	// Issues are the overlay entries that were NOT applied, and why.
+	Issues []issueView `json:"issues"`
+}
+
+type issueView struct {
+	Kind   string `json:"kind"` // dangling | redundant | invalid
+	Group  string `json:"group,omitempty"`
+	Field  string `json:"field"` // members | owners | readers | status
+	Name   string `json:"name"`
+	Detail string `json:"detail"`
+}
+
+// liveView is what the overlay changed on a group, per list. Only APPLIED
+// entries are here; a group the overlay did not change has no `live` at all,
+// which means "as git declares".
+type liveView struct {
+	Members deltaView `json:"members"`
+	Owners  deltaView `json:"owners"`
+	Readers deltaView `json:"readers"`
+}
+
+type deltaView struct {
+	Added   []string `json:"added"`
+	Removed []string `json:"removed"`
 }
 
 type pathsView struct {
@@ -111,18 +160,23 @@ type groupView struct {
 	// "write". darak reads this to decide which folders to show anonymous
 	// visitors and whether the anonymous helper may write.
 	Anonymous string `json:"anonymous"`
+	// Live is the overlay's part in this group's lists, when it has one.
+	Live *liveView `json:"live,omitempty"`
 }
 
 type userView struct {
-	Name     string  `json:"name"`
-	UID      uint32  `json:"uid"`
-	FullName string  `json:"full_name,omitempty"`
-	Status   string  `json:"status"`
-	Home     bool    `json:"home"`            // whether a personal home is provisioned
-	Quota    *uint64 `json:"quota,omitempty"` // byte limit (resolved from profile); null = unlimited
+	Name     string `json:"name"`
+	UID      uint32 `json:"uid"`
+	FullName string `json:"full_name,omitempty"`
+	Status   string `json:"status"`
+	// StatusOrigin is "live" when the overlay, not git, disabled this account.
+	StatusOrigin string  `json:"status_origin,omitempty"`
+	Home         bool    `json:"home"`            // whether a personal home is provisioned
+	Quota        *uint64 `json:"quota,omitempty"` // byte limit (resolved from profile); null = unlimited
 }
 
-func newRosterView(ro *roster.Roster, homeBase string, l fsops.ViewLayout) rosterView {
+func newRosterView(e *effective, homeBase string, l fsops.ViewLayout) rosterView {
+	ro := e.Roster
 	v := rosterView{
 		Schema: rosterSchema,
 		Paths:  pathsView{Home: homeBase, Groups: l.Groups, Views: l.Views},
@@ -148,6 +202,7 @@ func newRosterView(ro *roster.Roster, homeBase string, l fsops.ViewLayout) roste
 			Anonymous: g.Anonymous.String(),
 			All:       g.All.IsSet(),
 			ReadAll:   g.ReadAll,
+			Live:      newLiveView(e.Merged.Live[g.Name]),
 		})
 	}
 	for _, u := range ro.Users {
@@ -158,13 +213,43 @@ func newRosterView(ro *roster.Roster, homeBase string, l fsops.ViewLayout) roste
 			Status:   u.Status.String(),
 			Home:     u.WantsHome(),
 		}
+		if _, ok := e.Merged.Disabled[u.Name]; ok {
+			uv.StatusOrigin = "live"
+		}
 		if u.Quota != nil {
 			b := uint64(*u.Quota)
 			uv.Quota = &b
 		}
 		v.Users = append(v.Users, uv)
 	}
+	if e.Overlay {
+		v.Source = &sourceView{
+			RosterSHA256:      e.RosterSHA256,
+			OverlayGeneration: e.Merged.Generation,
+			Issues:            []issueView{},
+		}
+		for _, i := range e.Merged.Issues {
+			v.Source.Issues = append(v.Source.Issues, issueView{
+				Kind: string(i.Kind), Group: i.Group, Field: string(i.Field), Name: i.Name, Detail: i.Detail,
+			})
+		}
+	}
 	return v
+}
+
+func newLiveView(l *roster.Live) *liveView {
+	if l == nil {
+		return nil
+	}
+	names := func(cs []roster.Change) []string {
+		out := []string{}
+		for _, c := range cs {
+			out = append(out, c.Name)
+		}
+		return out
+	}
+	d := func(d roster.Delta) deltaView { return deltaView{Added: names(d.Added), Removed: names(d.Removed)} }
+	return &liveView{Members: d(l.Members), Owners: d(l.Owners), Readers: d(l.Readers)}
 }
 
 // viewsByReader inverts readers: for each reader group, the teams it may read

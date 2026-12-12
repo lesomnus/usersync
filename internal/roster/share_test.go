@@ -105,7 +105,7 @@ func TestShareLoads(t *testing.T) {
         to: team-b
         at: collab/proj
         until: 2027-03-31
-      - { path: data/raw, to: team-c, at: raw }
+      - { path: data/raw, to: team-c, at: raw, create: true }
   - { name: team-b, gid: 7002 }
   - { name: team-c, gid: 7003, all: true }
 `))
@@ -116,7 +116,7 @@ func TestShareLoads(t *testing.T) {
 		t.Fatalf("a valid share was refused: %v", err)
 	}
 	s := ro.Groups[0].Shares
-	if len(s) != 2 || s[0].Until == nil || s[0].Until.String() != "2027-03-31" || s[1].Until != nil {
+	if len(s) != 2 || s[0].Until == nil || s[0].Until.String() != "2027-03-31" || s[1].Until != nil || s[0].Create || !s[1].Create {
 		t.Fatalf("shares = %+v", s)
 	}
 }
@@ -218,6 +218,7 @@ func TestOverlayRefusesShares(t *testing.T) {
 	for _, src := range []string{
 		`{"generation":1,"groups":[{"name":"team-a","shares":[{"path":"p","to":"team-b","at":"p"}]}]}`,
 		`{"generation":1,"shares":[{"path":"p","to":"team-b","at":"p"}]}`,
+		`{"generation":1,"groups":[{"name":"team-a","shares":[{"path":"p","to":"team-b","at":"p","create":true}]}]}`,
 	} {
 		if _, err := LoadOverlay(strings.NewReader(src)); err == nil {
 			t.Errorf("an overlay with shares was read: %s", src)

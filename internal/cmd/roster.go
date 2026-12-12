@@ -179,12 +179,15 @@ type shareView struct {
 	// server's offset): the start of the day AFTER the roster's inclusive date.
 	// Absent when the share has no end.
 	Until string `json:"until,omitempty"`
+	// Create is true when usersync makes the folder if it is missing
+	// (usersync#39). Absent otherwise.
+	Create bool `json:"create,omitempty"`
 }
 
 func newShareViews(shares []roster.Share) []shareView {
 	var out []shareView
 	for _, s := range shares {
-		v := shareView{Path: s.Path, To: s.To, At: s.At}
+		v := shareView{Path: s.Path, To: s.To, At: s.At, Create: s.Create}
 		if s.Until != nil {
 			v.Until = s.Until.End(time.Local).Format(time.RFC3339)
 		}

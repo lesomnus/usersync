@@ -113,6 +113,9 @@ func renderAnnotated(e *effective) string {
 				if s.Until != nil {
 					text += ", until: " + s.Until.String()
 				}
+				if s.Create {
+					text += ", create: true"
+				}
 				line(6, text+" }", "git")
 			}
 		}

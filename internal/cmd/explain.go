@@ -28,7 +28,7 @@ import (
 func NewCmdExplain() *xli.Command {
 	return &xli.Command{
 		Name:  "explain",
-		Brief: "show who can read a group's folder, and what grants it",
+		Brief: "show who can read a group's folder, what it lends and is lent, and what grants it",
 		Synop: "For each named group (default: every group that declares readers or shares), prints the folder's mode and owner, the reader groups the roster declares, the folders it lends and is lent read-write (shares), and whether each view and share is actually mounted in THIS mount namespace. Reads only; needs no root.",
 
 		Args: arg.Args{

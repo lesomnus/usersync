@@ -102,7 +102,7 @@ func reconcileShares(desired *roster.Roster, actual *state.State, readerActions 
 		lent := describeShare(d)
 		if d.expired(actual.Now) {
 			if cur.Mounted {
-				down = append(down, unmount(key, d.ToGID, reasonf("%s; the loan ended with %s", lent, d.Until)))
+				down = append(down, unmount(key, d.ToGID, lent+"; that day has passed"))
 			}
 			continue
 		}

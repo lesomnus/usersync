@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/goccy/go-yaml"
 	"github.com/lesomnus/usersync/internal/cmd/config"
@@ -233,5 +234,66 @@ func TestYAMLScalar(t *testing.T) {
 		if got := yamlScalar(in); got != want {
 			t.Errorf("yamlScalar(%q) = %s; want %s", in, got, want)
 		}
+	}
+}
+
+// darak reads a group's shares from here: `until` as the instant the loan is
+// over — the start of the day after the roster's date, in the server's zone,
+// with its offset — and no `until` (and no `shares`) when there is none.
+func TestRosterViewShares(t *testing.T) {
+	seoul, err := time.LoadLocation("Asia/Seoul")
+	if err != nil {
+		t.Skipf("no tzdata: %v", err)
+	}
+	old := time.Local
+	time.Local = seoul
+	defer func() { time.Local = old }()
+
+	e := testEffective(t, `groups:
+  - name: team-a
+    gid: 10001
+    shares:
+      - { path: proj, to: team-b, at: collab/proj, until: 2027-03-31 }
+      - { path: data/raw, to: team-b, at: raw }
+  - name: team-b
+    gid: 10002
+`, "")
+	b, err := json.Marshal(newRosterView(e, "/srv/h", (&config.Config{Paths: config.PathsConfig{Groups: "/srv/g"}}).ViewLayout()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Groups []map[string]json.RawMessage `json:"groups"`
+	}
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	const want = `[{"path":"proj","to":"team-b","at":"collab/proj","until":"2027-04-01T00:00:00+09:00"},{"path":"data/raw","to":"team-b","at":"raw"}]`
+	if s := string(got.Groups[0]["shares"]); s != want {
+		t.Errorf("team-a shares = %s\nwant           %s", s, want)
+	}
+	if s, ok := got.Groups[1]["shares"]; ok {
+		t.Errorf("team-b, which lends nothing, has shares: %s", s)
+	}
+}
+
+// A group's shares are shown where the roster has them, as git's, and the text
+// still loads as the roster's YAML.
+func TestRenderAnnotatedShares(t *testing.T) {
+	got := renderAnnotated(testEffective(t, `groups:
+  - name: team-a
+    gid: 10001
+    shares: [{ path: proj, to: team-b, at: collab/proj, until: 2027-03-31 }]
+  - { name: team-b, gid: 10002 }
+`, ""))
+	if want := "      - { path: proj, to: team-b, at: \"collab/proj\", until: 2027-03-31 }  # git\n"; !strings.Contains(got, want) {
+		t.Errorf("missing %q in:\n%s", want, got)
+	}
+	ro, err := roster.Load(strings.NewReader(got))
+	if err != nil {
+		t.Fatalf("not the roster's YAML: %v\n%s", err, got)
+	}
+	if s := ro.Groups[0].Shares; len(s) != 1 || s[0].At != "collab/proj" || s[0].Until.String() != "2027-03-31" {
+		t.Errorf("shares as YAML = %+v", s)
 	}
 }

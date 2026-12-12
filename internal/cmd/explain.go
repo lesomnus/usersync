@@ -7,8 +7,10 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/lesomnus/usersync/internal/fsops"
+	"github.com/lesomnus/usersync/internal/reconcile"
 	"github.com/lesomnus/usersync/internal/roster"
 	"github.com/lesomnus/xli"
 	"github.com/lesomnus/xli/arg"
@@ -27,10 +29,10 @@ func NewCmdExplain() *xli.Command {
 	return &xli.Command{
 		Name:  "explain",
 		Brief: "show who can read a group's folder, and what grants it",
-		Synop: "For each named group (default: every group that declares readers), prints the folder's mode and owner, the reader groups the roster declares, and whether each one's read-only view is actually mounted in THIS mount namespace. Reads only; needs no root.",
+		Synop: "For each named group (default: every group that declares readers or shares), prints the folder's mode and owner, the reader groups the roster declares, the folders it lends and is lent read-write (shares), and whether each view and share is actually mounted in THIS mount namespace. Reads only; needs no root.",
 
 		Args: arg.Args{
-			&arg.RestStrings{Name: "group", Brief: "groups to explain (default: those with readers)"},
+			&arg.RestStrings{Name: "group", Brief: "groups to explain (default: those with readers or shares)"},
 		},
 		Flags: append(rosterFlags(), &flg.Switch{Name: "json", Brief: "machine-readable result"}),
 
@@ -56,10 +58,16 @@ func NewCmdExplain() *xli.Command {
 			// not be read" is itself part of the answer, and printing the declared
 			// side is still worth more than an error.
 			views, viewsErr := fs.ReadReaderViews(c.ViewLayout())
+			shares, sharesErr := fs.ReadShares(c.ViewLayout(), reconcile.Shares(ro))
+			if viewsErr == nil {
+				viewsErr = sharesErr
+			}
 
 			out := make([]groupExplain, 0, len(groups))
 			for _, g := range groups {
-				out = append(out, explainGroup(fs, ro, c.ViewLayout(), g, views))
+				e := explainGroup(fs, ro, c.ViewLayout(), g, views)
+				e.Lends, e.Receives = explainShares(ro, c.ViewLayout(), g.Name, shares, time.Now())
+				out = append(out, e)
 			}
 			if jsonRequested(cmd) {
 				enc := json.NewEncoder(cmd)
@@ -67,7 +75,7 @@ func NewCmdExplain() *xli.Command {
 				return enc.Encode(out)
 			}
 			if viewsErr != nil {
-				fmt.Fprintf(errW(cmd), "warning: could not read the mount table, so no view is reported as mounted: %v\n", viewsErr)
+				fmt.Fprintf(errW(cmd), "warning: could not read the mount table, so no view or share is reported as mounted: %v\n", viewsErr)
 			}
 			for i, e := range out {
 				if i > 0 {
@@ -81,7 +89,8 @@ func NewCmdExplain() *xli.Command {
 }
 
 // pickGroups resolves the named groups, or selects the ones worth explaining
-// when none were named: those that grant a reader and those that are one.
+// when none were named: those that grant a reader and those that are one, and
+// those that lend a folder and those that are lent one.
 func pickGroups(ro *roster.Roster, names []string) ([]roster.Group, error) {
 	byName := map[string]roster.Group{}
 	for _, g := range ro.Groups {
@@ -107,6 +116,9 @@ func pickGroups(ro *roster.Roster, names []string) ([]roster.Group, error) {
 				involved[r] = true
 			}
 		}
+	}
+	for _, s := range ro.Shares() {
+		involved[s.Owner], involved[s.To] = true, true
 	}
 	var out []roster.Group
 	for _, g := range ro.Groups {
@@ -142,6 +154,79 @@ type groupExplain struct {
 	// operator asks it both ways.
 	Readers []readerExplain `json:"readers"`
 	Reads   []string        `json:"reads"`
+	// Lends are the folders this group lends to another, read-write, and
+	// Receives the ones lent to it (usersync#35): the same relation both ways,
+	// as Readers and Reads are. Absent when there are none.
+	Lends    []shareExplain `json:"lends,omitempty"`
+	Receives []shareExplain `json:"receives,omitempty"`
+}
+
+// shareExplain is one share as `explain` reports it.
+type shareExplain struct {
+	From   string `json:"from"`
+	Folder string `json:"folder"` // the folder lent: <groups>/<from>/<path>
+	To     string `json:"to"`
+	Mount  string `json:"mount"` // where it appears: <groups>/<to>/<at>
+	// Until is the last day of the loan as the roster writes it, inclusive.
+	Until   string `json:"until,omitempty"`
+	Expired bool   `json:"expired"`
+	// Mounted: the declared share is mounted, in THIS mount namespace.
+	Mounted bool `json:"mounted"`
+	// Blocked is why it cannot be mounted, when it cannot.
+	Blocked string `json:"blocked,omitempty"`
+}
+
+// explainShares lists the shares group lends and receives, each with its mount
+// state as probed from here.
+func explainShares(ro *roster.Roster, l fsops.ViewLayout, group string, probes map[string]fsops.ShareProbe, now time.Time) (lends, receives []shareExplain) {
+	for _, s := range ro.Shares() {
+		if s.Owner != group && s.To != group {
+			continue
+		}
+		fs := fsops.Share{Owner: s.Owner, Path: s.Path, To: s.To, At: s.At}
+		p := probes[fs.Key()]
+		e := shareExplain{
+			From:    s.Owner,
+			Folder:  fs.Source(l.Groups),
+			To:      s.To,
+			Mount:   fs.Point(l.Groups),
+			Expired: s.Expired(now),
+			Mounted: p.Correct,
+			Blocked: p.Blocked,
+		}
+		if s.Until != nil {
+			e.Until = s.Until.String()
+		}
+		if s.Owner == group {
+			lends = append(lends, e)
+		} else {
+			receives = append(receives, e)
+		}
+	}
+	return lends, receives
+}
+
+// shareStatus is a share's state in a line of `explain`.
+func shareStatus(s shareExplain) string {
+	switch {
+	case s.Expired && s.Mounted:
+		return "EXPIRED but still mounted — the next apply takes it down"
+	case s.Expired:
+		return "expired"
+	case s.Mounted:
+		return "mounted"
+	case s.Blocked != "":
+		return "NOT MOUNTED — " + s.Blocked
+	default:
+		return "NOT MOUNTED — nobody in the receiving group can reach it from here"
+	}
+}
+
+func shareTerm(s shareExplain) string {
+	if s.Until == "" {
+		return "read-write"
+	}
+	return "read-write, until " + s.Until
 }
 
 func explainGroup(fs fsops.OS, ro *roster.Roster, l fsops.ViewLayout, g roster.Group, views map[string][]string) groupExplain {
@@ -210,5 +295,11 @@ func printExplain(cmd *xli.Command, e groupExplain) {
 	}
 	if len(e.Reads) > 0 {
 		cmd.Printf("  reads    this group is a reader of: %s\n", strings.Join(e.Reads, ", "))
+	}
+	for _, s := range e.Lends {
+		cmd.Printf("  lends    %s to %s (%s) at %s   %s\n", s.Folder, s.To, shareTerm(s), s.Mount, shareStatus(s))
+	}
+	for _, s := range e.Receives {
+		cmd.Printf("  receives %s from %s (%s) at %s   %s\n", s.Folder, s.From, shareTerm(s), s.Mount, shareStatus(s))
 	}
 }

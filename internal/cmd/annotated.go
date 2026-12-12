@@ -105,6 +105,17 @@ func renderAnnotated(e *effective) string {
 		} else {
 			annotateList(line, "members", g.Members, nil, l.Members)
 		}
+		// Shares are git's alone: the overlay cannot carry them.
+		if len(g.Shares) > 0 {
+			line(4, "shares:", "")
+			for _, s := range g.Shares {
+				text := fmt.Sprintf("- { path: %s, to: %s, at: %s", yamlScalar(s.Path), yamlScalar(s.To), yamlScalar(s.At))
+				if s.Until != nil {
+					text += ", until: " + s.Until.String()
+				}
+				line(6, text+" }", "git")
+			}
+		}
 	}
 
 	if len(ro.Users) == 0 {

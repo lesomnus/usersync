@@ -31,6 +31,8 @@ import (
 // With --reload-smb it also ends the SMB sessions of users whose access shrank,
 // since smbd keeps a session's groups for as long as it lives; with
 // --status-dir it reports after every cycle what it has applied (usersync#36).
+// It also cycles when a share's `until` runs out (usersync#35), since that is a
+// moment and not a change to any file.
 //
 // Change detection is a poll of the files' stat, not a filesystem-notify
 // dependency, keeping the single-static-binary property: a ConfigMap update
@@ -41,7 +43,7 @@ func NewCmdWatch() *xli.Command {
 	return &xli.Command{
 		Name:  "watch",
 		Brief: "apply the roster, then reconcile on every change (long-running)",
-		Synop: "For a container: applies the roster now and re-applies each time it, the live overlay or usersync.yaml changes, keeping the last good state when a change does not load. A config that leaves manage mode stops it. --reload-smb also rewrites smb.conf and reloads smbd each cycle, and ends the SMB sessions of users whose access narrowed. --status-dir/--status-name write <dir>/<name>.json after every cycle.",
+		Synop: "For a container: applies the roster now and re-applies each time it, the live overlay or usersync.yaml changes, keeping the last good state when a change does not load, and again at the moment a share's `until` runs out. A config that leaves manage mode stops it. --reload-smb also rewrites smb.conf and reloads smbd each cycle, and ends the SMB sessions of users whose access narrowed. --status-dir/--status-name write <dir>/<name>.json after every cycle.",
 
 		Flags: append(applyFlags(),
 			&flg.Switch{Name: "reload-smb", Brief: "also rewrite smb.conf and reload smbd each cycle"},
@@ -106,6 +108,12 @@ func NewCmdWatch() *xli.Command {
 				// pending are users whose sessions a cycle failed to close.
 				pending  []string
 				sessions = samba.NewSessions(run.Exec{})
+				// wake is when the next share in force runs out (usersync#35),
+				// zero when none will. A share's end is a moment, not a change
+				// to any file, so nothing else would notice it: the loop cycles
+				// at it, and a loan ends at its instant (to within --interval)
+				// rather than at whatever edit comes next.
+				wake time.Time
 			)
 
 			// One reconcile cycle: load the effective roster ONCE, apply it, then
@@ -115,7 +123,13 @@ func NewCmdWatch() *xli.Command {
 			// manual apply cannot interleave. A cycle that fails is logged, not
 			// fatal — the watcher keeps the last good state and tries the next
 			// change. Either way the status file says how it went.
-			cycle := func() {
+			//
+			// expired says the cycle is for a share's end. If the roster does not
+			// load then, the last good roster is applied again instead: it is
+			// the state in force, and that state includes the date its share
+			// ends — keeping the last good state must not mean keeping a loan
+			// past its end.
+			cycle := func(expired bool) {
 				var (
 					errs   []string
 					closed []string
@@ -154,6 +168,15 @@ func NewCmdWatch() *xli.Command {
 				// serving, rather than git alone.
 				e, err := loadEffective(cmd, c, c.Classifier())
 				if err != nil {
+					if expired && prev != nil {
+						fail("not applied, kept last good state, and applied it again for a share that ended: %v", err)
+						if err := applyRoster(ctx, cmd, c, prev, nil); err != nil && !errors.Is(err, errRefusals) {
+							fail("re-applying the last good state: %v", err)
+							return
+						}
+						wake = prev.NextShareExpiry(time.Now())
+						return
+					}
 					fail("not applied, kept last good state: %v", err)
 					return
 				}
@@ -169,6 +192,7 @@ func NewCmdWatch() *xli.Command {
 				}
 				last := prev
 				prev, appliedGen, appliedSHA = e.Roster, e.Merged.Generation, e.RosterSHA256
+				wake = prev.NextShareExpiry(time.Now())
 
 				if reloadSmb {
 					if _, err := smbconf.Apply(ctx, smbConfPath, c.Paths.Home, c.Paths.Groups, c.Paths.Views, e.Roster.Groups, run.Exec{}, true); err != nil {
@@ -190,7 +214,7 @@ func NewCmdWatch() *xli.Command {
 			}
 
 			cmd.Println("watch: initial apply")
-			cycle()
+			cycle(false)
 
 			// usersync.yaml is watched too, and reloaded in place. A ConfigMap
 			// updates both files at once, and a config change read only at start
@@ -250,8 +274,13 @@ func NewCmdWatch() *xli.Command {
 						cmd.Println("watch: overlay changed")
 						changed = true
 					}
+					expired := false
+					if !wake.IsZero() && !time.Now().Before(wake) {
+						cmd.Println("watch: a share's loan ended")
+						expired, changed = true, true
+					}
 					if changed {
-						cycle()
+						cycle(expired)
 					}
 				}
 			}

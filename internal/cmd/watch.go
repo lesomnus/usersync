@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/lesomnus/usersync/internal/cmd/config"
+	"github.com/lesomnus/usersync/internal/roster"
 	"github.com/lesomnus/usersync/internal/run"
+	"github.com/lesomnus/usersync/internal/samba"
 	"github.com/lesomnus/usersync/internal/smbconf"
 	"github.com/lesomnus/xli"
 	"github.com/lesomnus/xli/flg"
@@ -18,14 +21,18 @@ import (
 
 // `usersync watch` is the boot-and-hot-reload loop as a command.
 //
-// It applies the roster now, then reconciles again each time it or usersync.yaml
-// changes — the same cycle the container entrypoint used to drive from bash +
+// It applies the roster now, then reconciles again each time it, the live
+// overlay or usersync.yaml changes — the same cycle the container entrypoint used to drive from bash +
 // inotifywait, owned by usersync instead so the reconcile loop is ONE implementation with one
 // set of guarantees (validate-before-apply, the run lock, degrade-not-die on a
 // missing quota backend). With --reload-smb it also rewrites smb.conf and reloads
 // smbd each cycle — what an SMB-server container runs.
 //
-// Change detection is a poll of the two files' stat, not a filesystem-notify
+// With --reload-smb it also ends the SMB sessions of users whose access shrank,
+// since smbd keeps a session's groups for as long as it lives; with
+// --status-dir it reports after every cycle what it has applied (usersync#36).
+//
+// Change detection is a poll of the files' stat, not a filesystem-notify
 // dependency, keeping the single-static-binary property: a ConfigMap update
 // repoints the file to a new inode, so its mtime changes and the poll catches
 // it. A roster that fails to load is logged and skipped, leaving the last good
@@ -34,12 +41,14 @@ func NewCmdWatch() *xli.Command {
 	return &xli.Command{
 		Name:  "watch",
 		Brief: "apply the roster, then reconcile on every change (long-running)",
-		Synop: "For a container: applies the roster now and re-applies each time it or usersync.yaml changes, keeping the last good state when a change does not load. A config that leaves manage mode stops it. --reload-smb also rewrites smb.conf and reloads smbd each cycle.",
+		Synop: "For a container: applies the roster now and re-applies each time it, the live overlay or usersync.yaml changes, keeping the last good state when a change does not load. A config that leaves manage mode stops it. --reload-smb also rewrites smb.conf and reloads smbd each cycle, and ends the SMB sessions of users whose access narrowed. --status-dir/--status-name write <dir>/<name>.json after every cycle.",
 
 		Flags: append(applyFlags(),
 			&flg.Switch{Name: "reload-smb", Brief: "also rewrite smb.conf and reload smbd each cycle"},
 			&flg.String{Name: "smb-conf", Brief: "smb.conf path to edit (with --reload-smb)", Value: z.Ptr("/etc/samba/smb.conf")},
 			&flg.String{Name: "interval", Brief: "how often to poll the roster for changes", Value: z.Ptr("2s")},
+			&flg.String{Name: "status-dir", Brief: "after every cycle, write <dir>/<status-name>.json saying what is applied (with --status-name)"},
+			&flg.String{Name: "status-name", Brief: "this watcher's name in --status-dir, e.g. usersync-smb"},
 		),
 
 		Handler: xli.OnRun(func(ctx context.Context, cmd *xli.Command, next xli.Next) error {
@@ -75,29 +84,107 @@ func NewCmdWatch() *xli.Command {
 				smbConfPath = p
 			}
 
-			// One reconcile cycle: apply the roster, then (optionally) the shares.
-			// Each cycle takes the run lock so a concurrent `usersync member` edit or
-			// a manual apply cannot interleave. A cycle that fails is logged, not
-			// fatal — the watcher keeps the last good state and tries the next change.
+			statusDir, _ := flg.Get[string](cmd, "status-dir")
+			statusName, _ := flg.Get[string](cmd, "status-name")
+			if (statusDir == "") != (statusName == "") {
+				return fmt.Errorf("watch: --status-dir and --status-name go together")
+			}
+			if statusName != "" {
+				if err := validStatusName(statusName); err != nil {
+					return err
+				}
+			}
+
+			// What is in force: the effective roster the last cycle applied, and
+			// where it came from. prev is what the next cycle compares against to
+			// find narrowed users; nil until something has been applied, so the
+			// first cycle (with nothing to compare to) closes no sessions.
+			var (
+				prev       *roster.Roster
+				appliedGen uint64
+				appliedSHA string
+				// pending are users whose sessions a cycle failed to close.
+				pending  []string
+				sessions = samba.NewSessions(run.Exec{})
+			)
+
+			// One reconcile cycle: load the effective roster ONCE, apply it, then
+			// (optionally) the shares and the sessions — all from that one load, so
+			// an overlay rewritten mid-cycle cannot make the three disagree. Each
+			// cycle takes the run lock so a concurrent `usersync member` edit or a
+			// manual apply cannot interleave. A cycle that fails is logged, not
+			// fatal — the watcher keeps the last good state and tries the next
+			// change. Either way the status file says how it went.
 			cycle := func() {
+				var (
+					errs   []string
+					closed []string
+				)
+				fail := func(format string, args ...any) {
+					msg := fmt.Sprintf(format, args...)
+					fmt.Fprintln(errW(cmd), "watch: "+msg)
+					errs = append(errs, msg)
+				}
+				defer func() {
+					if statusDir == "" {
+						return
+					}
+					st := watchStatus{
+						Name:           statusName,
+						Generation:     appliedGen,
+						RosterSHA256:   appliedSHA,
+						OK:             len(errs) == 0,
+						Error:          strings.Join(errs, "; "),
+						ClosedSessions: closed,
+					}
+					if err := writeStatus(statusDir, st); err != nil {
+						fmt.Fprintf(errW(cmd), "watch: could not write the status file: %v\n", err)
+					}
+				}()
+
 				unlock, err := lockRun()
 				if err != nil {
-					fmt.Fprintf(errW(cmd), "watch: could not take the run lock: %v\n", err)
+					fail("could not take the run lock: %v", err)
 					return
 				}
 				defer unlock()
-				if err := runApplyOnce(ctx, cmd, c); err != nil {
-					fmt.Fprintf(errW(cmd), "watch: not applied, kept last good state: %v\n", err)
+
+				// An overlay that does not read fails here, before anything is
+				// applied: the last good state — revocations included — keeps
+				// serving, rather than git alone.
+				e, err := loadEffective(cmd, c, c.Classifier())
+				if err != nil {
+					fail("not applied, kept last good state: %v", err)
 					return
 				}
-				if reloadSmb {
-					ro, _, err := loadRoster(cmd, c, c.Classifier())
-					if err != nil {
-						fmt.Fprintf(errW(cmd), "watch: shares not updated: %v\n", err)
+				warnOverlay(cmd, e)
+				if err := applyRoster(ctx, cmd, c, e.Roster, e.Skipped); err != nil {
+					if !errors.Is(err, errRefusals) {
+						fail("not applied, kept last good state: %v", err)
 						return
 					}
-					if _, err := smbconf.Apply(ctx, smbConfPath, c.Paths.Home, c.Paths.Groups, c.Paths.Views, ro.Groups, run.Exec{}, true); err != nil {
-						fmt.Fprintf(errW(cmd), "watch: smb.conf/reload failed: %v\n", err)
+					// Everything but the refused entries was applied, so this IS
+					// the state in force now; carry on to shares and sessions.
+					fail("%v", err)
+				}
+				last := prev
+				prev, appliedGen, appliedSHA = e.Roster, e.Merged.Generation, e.RosterSHA256
+
+				if reloadSmb {
+					if _, err := smbconf.Apply(ctx, smbConfPath, c.Paths.Home, c.Paths.Groups, c.Paths.Views, e.Roster.Groups, run.Exec{}, true); err != nil {
+						fail("smb.conf/reload failed: %v", err)
+					}
+					// After apply, so a client that reconnects at once already
+					// gets the new groups. Done even if the reload failed: the
+					// memberships changed regardless.
+					var failed []string
+					closed, failed, err = closeNarrowed(ctx, sessions, last, e.Roster, pending)
+					pending = failed
+					if len(closed) > 0 {
+						cmd.Printf("watch: closed the SMB sessions of %s, whose access narrowed\n", strings.Join(closed, ", "))
+					}
+					if err != nil {
+						fail("closing SMB sessions (retried next cycle): %v", err)
 					}
 				}
 			}
@@ -112,6 +199,11 @@ func NewCmdWatch() *xli.Command {
 			// (no file) there is nothing to watch.
 			cfgPath := c.Path()
 			last, lastCfg := fileSig(rosterPath), fileSig(cfgPath)
+			// The overlay too: it is the fast path, and a poll that missed it would
+			// make an urgent revocation wait for the next roster change. Its path
+			// is re-read from c each tick, since a config reload may move it.
+			ovPath := c.Overlay
+			lastOv := fileSig(ovPath)
 			// The otel section as written, to tell a real change from the
 			// defaults Build filled into c.Otel at start.
 			var otelAsRead config.OtelConfig
@@ -148,6 +240,14 @@ func NewCmdWatch() *xli.Command {
 					if sig := fileSig(rosterPath); sig != last {
 						last = sig
 						cmd.Println("watch: roster changed")
+						changed = true
+					}
+					if c.Overlay != ovPath {
+						ovPath, lastOv = c.Overlay, fileSig(c.Overlay)
+						changed = true
+					} else if sig := fileSig(ovPath); sig != lastOv {
+						lastOv = sig
+						cmd.Println("watch: overlay changed")
 						changed = true
 					}
 					if changed {

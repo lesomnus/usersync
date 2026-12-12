@@ -54,7 +54,7 @@ usersync export          # print the current managed state as a roster.yaml (boo
 usersync export --format csv    # the RFC2307 id assignments, for seeding a directory
 usersync export --format ldif --base-dn 'OU=X,DC=corp,DC=example,DC=com'
 usersync audit           # read-only: does what the system resolves match the roster?
-usersync explain         # read-only: who can read each folder, and is the view actually mounted?
+usersync explain         # read-only: who can read (or, by a share, write) each folder, and is it actually mounted?
 usersync detach <user>   # release the LOCAL account, keep the home (hand the name to AD)
 usersync purge <user>    # DANGEROUS: archive home, delete account + UPG, reserve the uid
 usersync shares          # print the smb.conf [homes]+[<team>] block from the roster
@@ -232,6 +232,76 @@ the `readers` of every folder it reaches, as `all` is resolved into `members`.
 
 Like any reader, it needs `paths.views`.
 
+### Lending a folder: `shares`
+
+Sometimes one team has to work in a subfolder of another's for a while. Moving
+the folder into a joint team breaks every path that names it and has to be
+undone afterwards, so instead the team that owns it **lends** it (usersync#35):
+
+```yaml
+groups:
+  - name: team-a
+    gid: 10001
+    shares:
+      - path: proj            # <groups>/team-a/proj — relative to team-a's folder
+        to: team-b            # a declared group, not team-a itself
+        at: collab/proj       # <groups>/team-b/collab/proj — relative to team-b's folder
+        until: 2027-03-31     # optional: the last day, inclusive, in the server's time zone
+  - name: team-b
+    gid: 10002
+```
+
+The grant is the reader view's mount without `ro`, narrowed to the subfolder:
+
+```
+lent      <groups>/team-a/proj            on disk, unchanged
+mounted   <groups>/team-b/collab/proj     rw, id-mapped: team-a's gid shows as team-b's,
+                                          every other id as itself (team-b's own gid is not a source)
+```
+
+team-b's members read and write it by the group bits, in their own folder, over
+SMB and the web alike; what they create lands on disk as **team-a's** (the
+mapping runs backwards, and setgid inheritance carries team-a's gid). Nothing in
+the lent tree is chowned, chmodded or walked — lending, keeping and ending a
+share each cost one mount operation, whatever the folder holds.
+
+- **The mountpoint** is created if missing (`2770 root:team-b`, and so is any
+  missing directory on the way). If `at` already exists it must be an empty
+  directory: a non-empty one is not mounted over — that would hide team-b's
+  files — and is reported as `share-blocked` (a notice, not a failure), as is a
+  `path` that does not exist. A symbolic link anywhere in either path also
+  blocks the share: mount(8) follows links, and both trees are written by people.
+- **Ending it** — `until` passing, or the entry leaving the roster — is a lazy
+  unmount (`umount -l`): new lookups stop at once, SMB's included, and a file
+  already open keeps working until closed. The (empty) mountpoint stays. `watch`
+  cycles at the earliest coming `until`, so a share ends at its instant (within
+  `--interval`), not at the next unrelated change. A share found mounted that no
+  entry declares — removed while nothing ran — is taken down on the next cycle:
+  a read-write id-mapped mount inside a team folder is something only usersync
+  makes.
+- **Every pod that serves the data** makes its own, as views: `apply --nss-only`
+  and `watch --nss-only` keep the share actions.
+- **Validation** refuses the roster on: a `path`/`at` that is empty, absolute,
+  not clean, or has a `.`, `..` or `.trash` component; `to` undeclared, the giver
+  itself, or `anonymous` (its folder is open to the world, and the lent folder
+  would be too); an `at` whose first component is a group name (where a legacy
+  reader view would be); two shares of one group whose `path`s nest (the same
+  folder twice included); two shares into one group whose `at`s nest; and a
+  group's lent `path`s nesting with the `at`s it receives (an id-mapped tree
+  cannot hold another). An `all` group may receive a share; an `anonymous` group
+  may lend one.
+- **A team that receives a share and has readers:** the kernel will not id-map
+  a tree that holds an id-mapped mount, so a view of team-b cannot be made while
+  a share is mounted in it. When a view of team-b is to be mounted, apply takes
+  team-b's received shares down first and remounts them after, in the same run.
+  The view does not contain the share: lent to a team is not lent to its readers.
+- Shares are **git-only**. The live overlay refuses the key.
+
+`plan` shows `mount-share` / `unmount-share` / `share-blocked`, `explain` lists
+what a group lends and is lent and whether each is mounted here, and `roster`
+prints `shares` with `until` resolved to the instant it ends
+([docs/interface.md](./docs/interface.md)).
+
 ### Editing membership from a program
 
 `usersync member` is for callers that are not a person — a web UI, a script. It
@@ -357,6 +427,9 @@ A change that does not load leaves the last good state in force.
   to end exactly it). The client reconnects with the new groups. Not on the first
   cycle, not with `--nss-only`. Who was closed is in `closed_sessions`; a close
   that fails is retried on the next cycle.
+- A share's `until` is a moment, not a file change, so watch also cycles when the
+  earliest coming one passes. If the roster does not load at that moment, the
+  last good roster is applied again: it includes the date its share ends.
 
 ## Lifecycle (`status`) and uid reuse
 

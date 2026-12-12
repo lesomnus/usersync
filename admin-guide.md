@@ -172,6 +172,40 @@ reader 그룹의 기존 공유가 그 뷰를 이미 서빙한다.
 - reader 그룹이 **소유한** 파일은 그 뷰에서 안 보인다(매핑의 도착지는 출발지가 될 수 없다).
   reader 그룹으로 `chgrp` 하지 않으면 된다.
 
+### 3.2c 하위 폴더 빌려주기 (`shares`)
+팀 A 의 하위 폴더 하나를 팀 B 가 **한동안 같이 읽고 써야** 할 때. 폴더를 옮기지 않고, 주는 팀에 선언한다(usersync#35).
+```yaml
+groups:
+  - name: team-a
+    gid: 10001
+    shares:
+      - path: proj          # <groups>/team-a/proj   (A 폴더 기준 상대 경로)
+        to: team-b          # 받는 팀 — 선언된 그룹, 자기 자신 불가
+        at: collab/proj     # <groups>/team-b/collab/proj   (B 폴더 기준 상대 경로)
+        until: 2027-03-31   # 선택. 이 날짜까지(포함), 서버 타임존 기준
+  - { name: team-b, gid: 10002 }
+```
+```sh
+sudo ./usersync plan                # + mount-share team-b/collab/proj (lent by team-a: proj until 2027-03-31)
+sudo ./usersync apply
+./usersync explain team-a           # lends … mounted / NOT MOUNTED
+```
+
+reader 뷰와 같은 idmapped bind 에서 `ro` 만 빠지고, 원본이 하위 폴더로 좁아진 것이다:
+```
+원본     <groups>/team-a/proj            디스크 그대로
+마운트   <groups>/team-b/collab/proj     rw, team-a 의 gid 가 team-b 로 보인다 (나머지 id 는 그대로)
+```
+B 멤버는 그룹 모드 비트로 읽고 쓰고, B 가 만든 파일은 **디스크에 team-a 의 gid 로** 기록된다(매핑을 거꾸로 탄다). 공유된 트리의 파일은 chown/chmod/walk 하지 않는다 — 선언·유지·만료 모두 마운트 한 번.
+
+알아둘 것:
+- `at` 이 없으면 만든다(`2770 root:team-b`, 중간 디렉터리도). 이미 있는데 **비어 있지 않으면 마운트하지 않는다**(B 의 파일을 가리게 되므로) — `share-blocked` 알림으로 남기고 나머지는 계속한다. `path` 가 없을 때, 경로 중간에 심볼릭 링크가 있을 때도 같다.
+- `until` 이 지나거나 roster 에서 지우면 **lazy umount**(`umount -l`). 새 접근은 즉시 막히고 이미 열린 파일만 닫힐 때까지 동작한다. 마운트 지점(빈 디렉터리)은 남긴다. `watch` 는 가장 가까운 `until` 시각에 맞춰 한 번 더 돈다(`--interval` 이내).
+- 마운트는 네임스페이스 소속이라 SMB 파드와 웹 파드(`--nss-only`)가 **각자** 만든다. 재시작으로 사라져도 다음 cycle 이 다시 만들고, 그 사이에 roster 에서 빠진 공유는 다음 cycle 에 찾아서 내린다.
+- 검증(위반 시 roster 거부): `path`·`at` 은 비어 있지 않은 깨끗한 상대 경로(`.`·`..`·`.trash` 구성 요소 금지), `to` 는 선언된 다른 그룹이고 `anonymous` 가 아니어야 한다(세상에 열린 폴더 안에 붙으면 빌려준 폴더도 열린다). `at` 의 첫 구성 요소가 그룹 이름이면 거부(옛 reader 뷰 자리). 같은 팀의 `path` 끼리, 같은 받는 팀의 `at` 끼리, 한 팀이 빌려주는 `path` 와 받는 `at` 끼리 **포함 관계 금지**(같은 경로 포함). `all` 그룹은 받을 수 있고, `anonymous` 팀도 빌려줄 수 있다.
+- 받는 팀에 reader 가 있으면: 커널은 idmapped 마운트가 들어 있는 트리를 다시 idmap 하지 않는다(EPERM). 그래서 B 의 뷰를 새로 마운트해야 하는 cycle 에서는 B 가 받은 공유를 잠깐 내렸다가 뷰를 만든 뒤 다시 올린다. B 의 reader 에게는 공유가 보이지 않는다(B 에게 빌려준 것이지 B 의 reader 에게 준 것이 아니다).
+- `shares` 는 **git 으로만** 바꾼다. overlay 는 이 키를 거부한다.
+
 ### 3.3 오프보딩 (퇴사·휴직) — 데이터 보존, UID 예약
 **항목을 지우지 말고 `status`만 바꾼다.** 지우면 uid 예약이 풀려 나중에 재사용→파일 오소유 사고가 난다.
 ```yaml
@@ -306,7 +340,7 @@ roster.yaml (git)        선언. 계정·그룹·uid/gid 는 여기서만
 ```
 
 - `usersync.yaml` 의 `overlay: <경로>` 로 켠다(상대 경로는 `roster.yaml` 처럼 작업 디렉터리 기준). roster 를 읽는 **모든 명령**(`roster`·`plan`·`apply`·`audit`·`explain`·`shares`·`validate`·`watch`)이 같은 병합을 거친다. 설정이 없거나 파일이 아직 없으면 지금과 똑같다(generation 0).
-- overlay 가 할 수 있는 것: `members`/`owners`/`readers` **추가·회수**(git 이 준 것도 회수한다 — 권한은 overlay 가 이긴다), 계정 **정지**(`disabled`). 그 밖에는 아무것도 못 한다 — 계정·그룹 생성, uid/gid, `anonymous`/`all`/`read_all`, 정지 **해제**는 전부 git 으로만. 모르는 키가 있으면 파일 전체를 못 읽는 것으로 본다(roster 와 같은 strict 디코딩).
+- overlay 가 할 수 있는 것: `members`/`owners`/`readers` **추가·회수**(git 이 준 것도 회수한다 — 권한은 overlay 가 이긴다), 계정 **정지**(`disabled`). 그 밖에는 아무것도 못 한다 — 계정·그룹 생성, uid/gid, `anonymous`/`all`/`read_all`, `shares`, 정지 **해제**는 전부 git 으로만. 모르는 키가 있으면 파일 전체를 못 읽는 것으로 본다(roster 와 같은 strict 디코딩).
 - 병합 순서: git roster 를 평소처럼 검증 → **회수를 먼저 전부** 적용(회수는 늘 유효) → 추가를 **하나씩** 적용하며 그때마다 검증, 실패한 추가는 되돌리고 보고. 한 줄이 잘못돼도 회수는 반드시 적용된다.
 - 적용되지 않은 항목은 `issues` 로 보고한다(`roster` JSON 의 `source.issues`, 다른 명령은 stderr 경고): `dangling`(git 에서 지워진 그룹·사용자), `redundant`(git 과 이미 같음 — darak 이 다음 쓰기 때 정리), `invalid`(`all` 그룹의 members, 정지 외의 status, 검증 실패한 추가 등).
 - **overlay 를 못 읽으면**(문법 오류, 빈 파일, 권한) git 만으로 적용하지 **않는다** — 그러면 회수가 풀린다. 명령은 실패하고, `watch` 는 마지막으로 적용한 상태를 유지한 채 오류를 보고한다.
@@ -352,6 +386,8 @@ roster.yaml (git)        선언. 계정·그룹·uid/gid 는 여기서만
 - **reader 가 못 읽는다** — `usersync explain <팀>` 을 **그 서비스를 돌리는 컨테이너 안에서** 실행한다. 뷰는 마운트 네임스페이스 소속이라 밖에서 보면 원래 안 보인다. `NOT MOUNTED` 면 그 파드에서 `apply`(`--nss-only` 여도 된다)를 한 번 돌리면 된다.
 - **`mount read-only view ...: operation not permitted`** — `CAP_SYS_ADMIN` 이 없다. 컨테이너면 `privileged: true`.
 - **`refusing to mount a read-only view over ...: the directory is not empty`** — reader 그룹 폴더 안에 팀과 **같은 이름의 진짜 디렉터리**가 이미 있다. 마운트하면 그게 가려지므로 거부한다. 옮기거나 이름을 바꾼다.
+- **`share-blocked … is not empty`** — 공유를 붙일 `at` 에 이미 파일이 있다. 옮기거나 `at` 을 바꾼다. `… does not exist` 면 빌려줄 `path` 가 없는 것이다(A 쪽에서 만들면 다음 cycle 에 붙는다).
+- **공유가 안 보인다** — `usersync explain <팀>` 을 그 서비스를 돌리는 컨테이너 안에서 실행한다(뷰와 같은 이유). 만료(`until`)가 지났으면 `expired` 로 나온다.
 - **provider 자동탐지 실패** — `provider: auto`가 `useradd`→`adduser`→`pw` 순으로 찾는다. 없으면 `provider:`로 명시.
 - **`read overlay "…" (not falling back to the roster alone …)`** — overlay 파일이 있는데 못 읽는다(문법 오류·빈 파일·모르는 키). 일부러 git 만으로 돌지 않는 것이다(회수가 풀리므로). 파일을 고치거나, overlay 를 버릴 생각이면 파일을 **지운다**(없는 파일 = overlay 없음). `watch` 는 그동안 마지막 상태를 유지한다.
 - **`warning: overlay entry not applied: …`** — overlay 의 그 줄만 적용되지 않았다(§4.4 issues). 나머지는 적용됐다.

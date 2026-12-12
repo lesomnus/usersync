@@ -67,7 +67,8 @@ func TestValidateRejects(t *testing.T) {
 		"views containing groups": func(c *Config) { c.Paths.Views = "/" },
 		"views equal to home":     func(c *Config) { c.Paths.Views = c.Paths.Home },
 		// The old location is gone; asking for it is refused, not ignored.
-		"legacy_views on": func(c *Config) { on := true; c.LegacyViews = &on },
+		"legacy_views on":    func(c *Config) { on := true; c.LegacyViews = &on },
+		"newline in overlay": func(c *Config) { c.Overlay = "/etc/usersync/live\n.json" },
 	}
 	for name, mutate := range cases {
 		c := goodConfig()
@@ -95,6 +96,7 @@ func TestReadFromFileRejectsUnknownKey(t *testing.T) {
 		{"typo'd nested block", "protcet:\n  system_floor: 5000\n", true},
 		{"typo'd key inside a good block", "protect:\n  system_flor: 5000\n", true},
 		{"the correct spelling still loads", "mode: audit\n", false},
+		{"overlay is a key", "mode: audit\noverlay: roster.live.json\n", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			p := filepath.Join(t.TempDir(), "usersync.yaml")

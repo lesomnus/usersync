@@ -11,6 +11,7 @@ import (
 	"github.com/lesomnus/usersync/internal/quota"
 	"github.com/lesomnus/usersync/internal/reconcile"
 	"github.com/lesomnus/usersync/internal/report"
+	"github.com/lesomnus/usersync/internal/roster"
 	"github.com/lesomnus/usersync/internal/run"
 	"github.com/lesomnus/usersync/internal/secret"
 	"github.com/lesomnus/xli"
@@ -89,13 +90,23 @@ func NewCmdApply() *xli.Command {
 // root / lock preamble, factored out so `watch` can run the same cycle on each
 // roster change. The caller holds the run lock and has checked root + manage mode.
 func runApplyOnce(ctx context.Context, cmd *xli.Command, c *config.Config) error {
-	cls := c.Classifier()
-	nssOnly, _ := flg.Get[bool](cmd, "nss-only")
-
-	ro, skipped, err := loadRoster(cmd, c, cls)
+	ro, skipped, err := loadRoster(cmd, c, c.Classifier())
 	if err != nil {
 		return err
 	}
+	return applyRoster(ctx, cmd, c, ro, skipped)
+}
+
+// errRefusals is applyRoster's error when every action ran but the roster has
+// entries that need a person (refusals). What could be applied was, which is
+// what `watch` needs to tell apart from a run that failed part-way.
+var errRefusals = errors.New("apply completed but roster contains refusals requiring manual intervention")
+
+// applyRoster is runApplyOnce on a roster already loaded, so `watch` can load
+// once and use the same effective roster for apply, shares and sessions.
+func applyRoster(ctx context.Context, cmd *xli.Command, c *config.Config, ro *roster.Roster, skipped []roster.Skipped) error {
+	cls := c.Classifier()
+	nssOnly, _ := flg.Get[bool](cmd, "nss-only")
 	warnSkipped(cmd, skipped)
 
 	runner := run.Exec{}
@@ -183,7 +194,7 @@ func runApplyOnce(ctx context.Context, cmd *xli.Command, c *config.Config) error
 		return fmt.Errorf("apply: %w", applyErr)
 	}
 	if report.ExitCode(res) != 0 {
-		return fmt.Errorf("apply completed but roster contains refusals requiring manual intervention")
+		return errRefusals
 	}
 	return nil
 }

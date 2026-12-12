@@ -9,7 +9,7 @@ Today's consumers:
 
 | Consumer | What it uses |
 |---|---|
-| [darak](https://github.com/lesomnus/darak) | the on-disk layout (it opens files as the user, and routes a reader to their view), `roster`, `member`, `apply`, `audit --json`, `export --format csv`, `passwd` |
+| [darak](https://github.com/lesomnus/darak) | the on-disk layout (it opens files as the user, and routes a reader to their view), `roster`, `roster --annotated`, `member`, `apply`, `audit --json`, `export --format csv`, `passwd`; it writes the live overlay and reads `watch`'s status files |
 | Samba | the share block `shares --write` splices into smb.conf |
 | an AD import (PowerShell) | `export --format csv` |
 
@@ -116,6 +116,13 @@ stdout. Logs go to stderr. The exit code is non-zero if the roster does not load
 An authorization decision should rest on this output: it is what an operator
 reviewed and committed.
 
+With a live overlay configured (`overlay:` in `usersync.yaml`, below), it is the
+**effective** roster — the declaration with the overlay applied, which is what
+the server enforces — and three fields say where it differs from git: `live`,
+`status_origin` and `source`. An overlay that cannot be read makes the command
+fail; it never falls back to the declaration alone. Without `overlay:` the output
+is exactly as before (no `source`).
+
 ```json
 { "schema": 2, "paths": { "home": "…", "groups": "…", "views": "…" }, "groups": [ … ], "users": [ … ] }
 ```
@@ -139,12 +146,25 @@ reviewed and committed.
 | `users[].status` | `"active"` \| `"disabled"` \| `"reserved"` | |
 | `users[].home` | bool | whether `<home>/<user>` is provisioned |
 | `users[].quota` | uint64 bytes, omitted if unlimited | `0` is a limit (no space), not "unlimited" |
+| `groups[].live` | object, omitted if the overlay did not change this group | `{members, owners, readers}`, each `{added: string[], removed: string[]}`: the overlay entries **applied** to this group. The lists above already include them. |
+| `users[].status_origin` | `"live"`, omitted otherwise | the overlay, not git, disabled this account |
+| `source` | object, only when `overlay:` is configured | what this output was built from |
+| `source.roster_sha256` | hex string | sha256 of `roster.yaml` as read |
+| `source.overlay_generation` | uint64 | the overlay's `generation`; `0` while the file does not exist |
+| `source.issues` | `{kind, group, field, name, detail}[]` | overlay entries **not** applied. `kind` is `dangling`, `redundant` or `invalid`; `field` is `members`, `owners`, `readers` or `status`; `group` is omitted for a user entry, whose `name` is the user. `detail` is prose. |
 
 Also guaranteed: groups and users come out in roster order, and list fields are
 `[]`, never `null`. Only entries this installation manages are printed
 (out-of-range ids are skipped with a warning on stderr).
 
-Pinned by: `internal/integration` `TestInterfaceRosterOutput`, byte for byte.
+Pinned by: `internal/integration` `TestInterfaceRosterOutput`, byte for byte;
+`TestInterfaceRosterWithOverlay` and `internal/cmd` `TestRosterView*` for the
+overlay fields.
+
+`roster --annotated` prints the same effective roster as YAML for a person, each
+entry commented with its origin (`# git`, `# live · <by> · <at>`) and each git
+entry the overlay revoked commented out. It is meant to be shown as it is; its
+comments are not an interface and must not be parsed.
 
 History of `schema`:
 
@@ -153,6 +173,53 @@ History of `schema`:
   same as `1`.
 - `1`: `paths` and `groups[].views`. A view's path was the legacy location until
   `paths.views` was set.
+
+### The live overlay (`overlay:`), written by darak
+
+usersync reads this file and never writes it. JSON (a subset of YAML; decoded
+strictly, so an unknown key makes the whole file unreadable):
+
+```json
+{ "generation": 42,
+  "groups": [ { "name": "team-a",
+                "members": [ { "name": "bob", "op": "add", "by": "alice", "at": "2026-12-12T14:03:00+09:00" } ],
+                "owners":  [],
+                "readers": [ { "name": "team-b", "op": "remove", "by": "root", "at": "…", "reason": "…" } ] } ],
+  "users": [ { "name": "dave", "status": "disabled", "by": "root", "at": "…", "reason": "…" } ] }
+```
+
+- `generation` (uint64) is bumped by the writer on every write. usersync only
+  echoes it (`roster`'s `source`, `watch`'s status file).
+- `op` is `add` or `remove`. `users[].status` may only be `disabled`.
+- `by`, `at` (RFC 3339) and `reason` are optional and only displayed.
+- A name appears once per list. If one is both added and removed, the removal
+  wins and the addition is reported `invalid`.
+- Absent file: no overlay, generation 0. Present but unreadable or empty: an
+  error, never "no overlay".
+
+Merge rules (what is applied, what is reported) are in the
+[README](../README.md#live-overlay-overlay). Pinned by: `internal/roster`
+`TestMergeRules`, `TestMergeRemovalsFirst`, `TestLoadOverlayRejectsWhatIsNotAccess`.
+
+### `usersync watch --status-dir <dir> --status-name <name>`
+
+After every cycle, successful or not, `watch` replaces `<dir>/<name>.json`
+atomically (temp file + rename, mode `0644`):
+
+```json
+{ "name": "usersync-smb", "generation": 42, "roster_sha256": "…",
+  "at": "2026-12-12T15:00:02+09:00", "ok": true, "error": "", "closed_sessions": ["carol"] }
+```
+
+| Field | Meaning |
+|---|---|
+| `name` | `--status-name` |
+| `generation` / `roster_sha256` | the overlay generation and roster of the state **in force**. A failed cycle leaves them at the last applied state (0 / `""` before the first). |
+| `at` | RFC 3339, when the cycle ended |
+| `ok` / `error` | whether the cycle fully succeeded; `error` is prose, `""` when ok |
+| `closed_sessions` | with `--reload-smb`: users whose SMB sessions this cycle ended because their access narrowed. A user who had no session is not listed. `[]` otherwise. |
+
+Pinned by: `internal/cmd` `TestWriteStatus`, `TestCloseNarrowed`.
 
 ### `usersync member add|remove <user> <group> [--json]` and `usersync apply`
 

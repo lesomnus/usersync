@@ -235,5 +235,14 @@ fi
 # Dockerfile) is what reaps them and their helpers.
 accounts_cache_follow
 
-log "usersync watch --reload-smb"
-exec usersync watch --reload-smb
+# With USERSYNC_STATUS_DIR set, watch reports after every cycle what it has
+# applied (overlay generation, roster hash, closed SMB sessions) in
+# $USERSYNC_STATUS_DIR/$USERSYNC_STATUS_NAME.json — how darak learns a live
+# overlay write has reached SMB (usersync#36).
+watch_args=(--reload-smb)
+if [[ -n ${USERSYNC_STATUS_DIR:-} ]]; then
+	watch_args+=(--status-dir "$USERSYNC_STATUS_DIR" --status-name "${USERSYNC_STATUS_NAME:-usersync-smb}")
+fi
+
+log "usersync watch ${watch_args[*]}"
+exec usersync watch "${watch_args[@]}"

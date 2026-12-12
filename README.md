@@ -62,6 +62,9 @@ usersync shares --write  # splice it into smb.conf (testparm-validated, .bak kep
 usersync passwd <user>   # print a user's seed-derived initial SMB password (to deliver / reset to)
 usersync validate        # static-check config + roster (no root, no system access) — a CI/pre-commit gate
 usersync roster          # print the DECLARED roster as JSON (vs `export`, which scans the system)
+usersync roster --annotated  # the effective roster as YAML, each entry commented with its origin (git / live)
+usersync watch           # apply now, then again on every roster / overlay / config change (long-running)
+usersync watch --reload-smb  # the SMB server's loop: also smb.conf + reload, and close narrowed sessions
 usersync member add <user> <team>      # edit team membership IN the roster (no system change)
 usersync member remove <user> <team>   #   preserves comments and layout; run `apply` after
 usersync detach --keep-upg <user>   # recommended form: leaves the UPG so `ls -l` still names the group
@@ -249,6 +252,111 @@ which leaves room for `plan` in between exactly as there is for a hand edit.
 One caveat, once: the printer emits a single space before a trailing comment, so
 the first machine write re-aligns hand-aligned inline comments. Subsequent
 writes do not.
+
+## Live overlay (`overlay:`)
+
+Every change through git takes a commit, a sync and a rollout before `watch`
+sees it — tens of seconds to minutes, which is too slow for "take this person's
+access away now". So the roster has a second, much smaller layer:
+
+```
+roster.yaml (git)       declaration — accounts, groups, uid/gid. Only here.
+  ⊕ roster.live.json    overlay — access only, written by darak
+  = effective roster    what usersync applies
+```
+
+`overlay: <path>` in `usersync.yaml` turns it on (a relative path is relative to
+the working directory, like `roster.yaml`). Every command that reads the roster —
+`roster`, `plan`, `apply`, `audit`, `explain`, `shares`, `validate`, `watch` —
+reads the effective roster, through one merge. Unset, or set to a file that does
+not exist yet, is the roster alone, exactly as before.
+
+```json
+{ "generation": 42,
+  "groups": [ { "name": "team-a",
+      "members": [ { "name": "bob",   "op": "add",    "by": "alice", "at": "2026-12-12T14:03:00+09:00" },
+                   { "name": "carol", "op": "remove", "by": "root",  "at": "2026-12-12T15:00:00+09:00", "reason": "left" } ],
+      "owners": [], "readers": [ { "name": "team-b", "op": "add", "by": "root", "at": "…" } ] } ],
+  "users": [ { "name": "dave", "status": "disabled", "by": "root", "at": "…", "reason": "…" } ] }
+```
+
+What it may do, and nothing else:
+
+| | git | overlay |
+|---|:---:|:---:|
+| create users and groups; uid/gid, names, profile, quota, home | ✓ | ✗ |
+| **add** to `members` / `owners` / `readers` | ✓ | ✓ |
+| **remove** from `members` / `owners` / `readers` (including what git granted) | ✓ | ✓ |
+| **disable** an account | ✓ | ✓ |
+| re-enable a disabled or reserved account | ✓ | ✗ — only git |
+| `anonymous`, `all`, `read_all` | ✓ | ✗ |
+
+The overlay wins over git for access, because an urgent revocation must not wait
+for a commit. Status only narrows. Anything else — `gid`, `anonymous`, a status
+other than `disabled`, a misspelled key — makes the file unreadable (it is
+decoded strictly, like the roster).
+
+How it is merged:
+
+1. `roster.yaml` loads and validates as always; a failure there is fatal as always.
+2. Removals (`remove`, `disabled`) apply first, all of them. A removal only
+   narrows access, so it is always valid.
+3. Additions apply one at a time, and the roster is validated after each. One
+   that fails is reverted and reported; the rest still apply.
+4. Entries that are not applied are reported as `issues` (in `roster`'s JSON,
+   as warnings on stderr elsewhere): `dangling` (names a group or user the roster
+   does not declare), `redundant` (git already says so), `invalid` (anything the
+   overlay may not do, or an addition that failed validation).
+
+An overlay that exists but cannot be read is **not** treated as absent: that
+would lift every revocation in it. Commands fail; `watch` keeps the last state it
+applied and says so.
+
+It never writes onto files. What an entry changes is a group membership, a
+gshadow line, a view mount or a tdbsam flag: the cost is per entry, not per file.
+Losing the whole overlay loses only the access granted on the web — every account
+and every file owner is in git.
+
+`usersync roster` then prints the effective roster, with `groups[].live` (what
+the overlay added and removed), `users[].status_origin: "live"` and a `source`
+block (`roster_sha256`, `overlay_generation`, `issues`); see
+[`docs/interface.md`](docs/interface.md). `usersync roster --annotated` is the
+same for a person:
+
+```yaml
+# roster.yaml sha256:… · overlay generation 42
+groups:
+  - name: team-a
+    gid: 10001            # git
+    members:
+      - alice             # git
+      - bob               # live · alice · 2026-12-12 14:03
+      # - carol           # git, revoked by live · root · 2026-12-12 15:00 · left
+```
+
+### `watch`
+
+`usersync watch` applies the roster, then polls `roster.yaml`, the overlay and
+`usersync.yaml` (every `--interval`, default 2s) and applies again on a change.
+A change that does not load leaves the last good state in force.
+
+- `--status-dir <dir> --status-name <name>` writes `<dir>/<name>.json` after every
+  cycle, atomically, whether it succeeded or not:
+  `{ "name", "generation", "roster_sha256", "at", "ok", "error", "closed_sessions" }`.
+  On a failed cycle `generation` and `roster_sha256` stay those of the state
+  still in force. This is how the overlay's writer knows a write has taken
+  effect on each pod.
+- `--reload-smb` (the SMB server) also rewrites smb.conf and reloads smbd, and
+  **ends the SMB sessions of users whose access narrowed**. smbd fixes a user's
+  groups when a session is set up, so a member removed from a team keeps reaching
+  its folder over an open session until the client reconnects. After each apply,
+  watch compares the effective roster with the one it applied before; anyone who
+  reaches some folder less far than before (write → read → nothing, counting
+  reader groups and `read_all`) or is no longer active has their smbd connection
+  shut down (`smbstatus --json` to find the process, `smbcontrol <pid> shutdown`
+  to end exactly it). The client reconnects with the new groups. Not on the first
+  cycle, not with `--nss-only`. Who was closed is in `closed_sessions`; a close
+  that fails is retried on the next cycle.
 
 ## Lifecycle (`status`) and uid reuse
 

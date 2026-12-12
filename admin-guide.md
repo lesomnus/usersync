@@ -68,6 +68,7 @@ mode: manage                      # manage | audit — audit은 AD 인계 후(§
 on_out_of_scope: error            # error | skip
 seed_file: ./seed.secret
 provider: auto                    # auto | shadow-utils | busybox | pw
+overlay: roster.live.json         # (선택) live overlay 경로 — §4.4. 없으면 roster.yaml만
 ```
 스키마 상세는 [plan.md §4](./plan.md).
 
@@ -294,6 +295,33 @@ smbd profiling level = count      # 디렉터리 순회(readdir) 카운터 — f
 - **열린 파일은 여전히 끊긴다.** Samba는 persistent handle이 없어서, 클라이언트가 다시 연결하고 다시 연다. 넘겨받기는 그 틈을 줄일 뿐이다.
 - 노드가 재부팅되는 경우처럼 옛 파드가 없으면 포트가 비어 있으므로 바로 smbd를 띄운다. `SMB_HANDOFF`가 없으면 지금까지처럼 바로 띄운다.
 
+### 4.4 웹에서 바꾼 권한 — live overlay (`overlay:`)
+
+git 경로(커밋 → 동기화 → ConfigMap → `watch`)는 반영까지 수십 초~분이 걸린다. 급하게 막아야 할 때 이걸 기다리지 않도록, roster 위에 **권한만 담는 얇은 레이어**를 하나 더 둔다.
+
+```
+roster.yaml (git)        선언. 계정·그룹·uid/gid 는 여기서만
+  ⊕ roster.live.json     overlay. 권한만. darak 이 쓰고 usersync 는 읽기만
+  = effective roster     usersync 가 적용하는 것
+```
+
+- `usersync.yaml` 의 `overlay: <경로>` 로 켠다(상대 경로는 `roster.yaml` 처럼 작업 디렉터리 기준). roster 를 읽는 **모든 명령**(`roster`·`plan`·`apply`·`audit`·`explain`·`shares`·`validate`·`watch`)이 같은 병합을 거친다. 설정이 없거나 파일이 아직 없으면 지금과 똑같다(generation 0).
+- overlay 가 할 수 있는 것: `members`/`owners`/`readers` **추가·회수**(git 이 준 것도 회수한다 — 권한은 overlay 가 이긴다), 계정 **정지**(`disabled`). 그 밖에는 아무것도 못 한다 — 계정·그룹 생성, uid/gid, `anonymous`/`all`/`read_all`, 정지 **해제**는 전부 git 으로만. 모르는 키가 있으면 파일 전체를 못 읽는 것으로 본다(roster 와 같은 strict 디코딩).
+- 병합 순서: git roster 를 평소처럼 검증 → **회수를 먼저 전부** 적용(회수는 늘 유효) → 추가를 **하나씩** 적용하며 그때마다 검증, 실패한 추가는 되돌리고 보고. 한 줄이 잘못돼도 회수는 반드시 적용된다.
+- 적용되지 않은 항목은 `issues` 로 보고한다(`roster` JSON 의 `source.issues`, 다른 명령은 stderr 경고): `dangling`(git 에서 지워진 그룹·사용자), `redundant`(git 과 이미 같음 — darak 이 다음 쓰기 때 정리), `invalid`(`all` 그룹의 members, 정지 외의 status, 검증 실패한 추가 등).
+- **overlay 를 못 읽으면**(문법 오류, 빈 파일, 권한) git 만으로 적용하지 **않는다** — 그러면 회수가 풀린다. 명령은 실패하고, `watch` 는 마지막으로 적용한 상태를 유지한 채 오류를 보고한다.
+- 파일 메타데이터는 건드리지 않는다. 바뀌는 건 그룹 멤버십·gshadow·뷰 마운트·tdbsam 플래그뿐이라 비용은 항목 수에 비례한다. overlay 를 통째로 잃어도 잃는 건 웹에서 준 권한뿐, 계정과 파일 소유(uid/gid)는 git 에 그대로 있다.
+
+지금 무엇이 적용돼 있고 어디서 왔는지는:
+```sh
+./usersync roster --annotated      # effective roster 를 YAML 로, 항목마다 출처 주석(# git / # live · 누가 · 언제)
+./usersync roster                  # 같은 내용을 JSON 으로 (groups[].live, users[].status_origin, source)
+```
+
+**`watch` 의 반영 보고와 세션 종료.** `watch` 는 roster·config 와 함께 overlay 파일도 감시한다(`--interval`, 기본 2초).
+- `--status-dir <dir> --status-name <name>` 을 주면 매 cycle 끝에(성공이든 실패든) `<dir>/<name>.json` 을 원자적으로 쓴다: `{name, generation, roster_sha256, at, ok, error, closed_sessions}`. 실패한 cycle 에서는 `generation`/`roster_sha256` 이 **지금 실제로 적용된 상태**의 값으로 남는다. darak 은 이걸로 "웹 반영 ✓ · SMB 반영 ✓ · 세션 종료 ✓" 를 보여준다. 이미지 엔트리포인트는 `USERSYNC_STATUS_DIR`(과 `USERSYNC_STATUS_NAME`, 기본 `usersync-smb`)이 있으면 이 플래그를 붙인다.
+- `--reload-smb` 에서는 **권한이 좁아진 사용자의 SMB 세션을 끊는다.** smbd 는 접속할 때 그룹을 고정하므로, 멤버에서 빼도 재접속 전까지 계속 접근된다. 직전에 적용한 effective 와 비교해 어떤 폴더에 대한 접근이 줄었거나(쓰기 → 읽기 → 없음, reader 그룹·`read_all` 포함) active 가 아니게 된 사용자를 골라, 그 사용자의 smbd 프로세스만 `smbcontrol <pid> shutdown` 으로 내린다(`smbstatus --json` 으로 찾는다). 클라이언트는 다시 붙으면서 새 그룹으로 접속한다. 첫 cycle 과 `--nss-only` 에서는 하지 않는다. 끊은 사용자는 `closed_sessions` 에 남고, 실패한 것은 다음 cycle 에 다시 시도한다.
+
 ---
 
 ## 5. 안전 규칙 (반드시 숙지)
@@ -325,6 +353,8 @@ smbd profiling level = count      # 디렉터리 순회(readdir) 카운터 — f
 - **`mount read-only view ...: operation not permitted`** — `CAP_SYS_ADMIN` 이 없다. 컨테이너면 `privileged: true`.
 - **`refusing to mount a read-only view over ...: the directory is not empty`** — reader 그룹 폴더 안에 팀과 **같은 이름의 진짜 디렉터리**가 이미 있다. 마운트하면 그게 가려지므로 거부한다. 옮기거나 이름을 바꾼다.
 - **provider 자동탐지 실패** — `provider: auto`가 `useradd`→`adduser`→`pw` 순으로 찾는다. 없으면 `provider:`로 명시.
+- **`read overlay "…" (not falling back to the roster alone …)`** — overlay 파일이 있는데 못 읽는다(문법 오류·빈 파일·모르는 키). 일부러 git 만으로 돌지 않는 것이다(회수가 풀리므로). 파일을 고치거나, overlay 를 버릴 생각이면 파일을 **지운다**(없는 파일 = overlay 없음). `watch` 는 그동안 마지막 상태를 유지한다.
+- **`warning: overlay entry not applied: …`** — overlay 의 그 줄만 적용되지 않았다(§4.4 issues). 나머지는 적용됐다.
 - **`refusing to apply: mode is "audit"`** — 설정이 계정 소유권을 디렉터리 서비스에 넘긴 상태(§3.7). 의도한 것이면 `usersync audit`을 쓰고, 소유권을 되찾으려면 `usersync.yaml`의 `mode`를 `manage`로 되돌린다.
 
 ---

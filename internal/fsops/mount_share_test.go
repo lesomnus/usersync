@@ -283,3 +283,90 @@ func TestMountViewOfAReceiverNeedsItsSharesDown(t *testing.T) {
 		t.Errorf("the view shows the share at %s; a team's readers are not lent its shares", inView)
 	}
 }
+
+// A `create` share whose folder is missing (usersync#39): the folder and the
+// directory on the way to it are made as a's team folder is — root:a, 2770,
+// setgid — and then it mounts like any other, b writing into it as a. The
+// probe goes from SourceMissing to Correct, and a second run makes nothing.
+func TestMountShareCreatesItsSource(t *testing.T) {
+	l, s := shareScratch(t)
+	fs := OS{}
+	s.Path, s.Create, s.SourcePerm = "new/proj", true, 0o2770
+	src, point := s.Source(l.Groups), s.Point(l.Groups)
+
+	if p := probe(t, l, s); !p.SourceMissing || p.Blocked != "" || p.Mounted {
+		t.Fatalf("before: %+v; want SourceMissing", p)
+	}
+	if err := fs.MountShare(l, s); err == nil {
+		t.Fatal("MountShare mounted a folder that does not exist yet")
+	}
+	if err := fs.EnsureShareSource(l, s); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	for _, d := range []string{filepath.Dir(src), src} {
+		fi, err := os.Lstat(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := fi.Sys().(*syscall.Stat_t)
+		if st.Uid != 0 || st.Gid != shareOwnerGID || fi.Mode()&(os.ModePerm|os.ModeSetgid) != 0o770|os.ModeSetgid || !fi.IsDir() {
+			t.Errorf("%s is %d:%d %v; want a directory 0:%d %v", d, st.Uid, st.Gid, fi.Mode(), shareOwnerGID, 0o770|os.ModeSetgid)
+		}
+	}
+	if p := probe(t, l, s); p.SourceMissing || p.Blocked != "" {
+		t.Fatalf("after making it: %+v; want mountable", p)
+	}
+
+	if err := fs.MountShare(l, s); err != nil {
+		t.Fatalf("mount: %v", err)
+	}
+	if p := probe(t, l, s); !p.Mounted || !p.Correct {
+		t.Fatalf("after mounting: %+v", p)
+	}
+	if g := gidOf(t, point); g != shareToGID {
+		t.Errorf("%s presents gid %d; want %d", point, g, shareToGID)
+	}
+	if err := writeAs(filepath.Join(point, "from-b.txt"), shareToGID); err != nil {
+		t.Fatalf("a member of the receiving group could not write into the made folder: %v", err)
+	}
+	if g := gidOf(t, filepath.Join(src, "from-b.txt")); g != shareOwnerGID {
+		t.Errorf("a file b wrote is gid %d on disk; want the owner's %d (setgid)", g, shareOwnerGID)
+	}
+
+	// Made already: nothing is chowned or chmodded again.
+	if err := os.Chmod(src, 0o2750|os.ModeSetgid); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.EnsureShareSource(l, s); err != nil {
+		t.Fatalf("again: %v", err)
+	}
+	if fi, err := os.Lstat(src); err != nil {
+		t.Fatal(err)
+	} else if m := fi.Mode() & (os.ModePerm | os.ModeSetgid); m != 0o750|os.ModeSetgid {
+		t.Errorf("an existing folder was chmodded to %v", m)
+	}
+}
+
+// A link where the folder would be made is refused, and nothing is made where
+// it points: a member of a cannot have usersync make, as root, a folder of a's
+// inside another team's tree.
+func TestMountShareCreateRefusesALink(t *testing.T) {
+	l, s := shareScratch(t)
+	other := filepath.Join(l.Groups, "c")
+	if err := os.Mkdir(other, 0o2770); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, filepath.Join(l.Groups, "a", "lnk")); err != nil {
+		t.Fatal(err)
+	}
+	s.Path, s.Create, s.SourcePerm = "lnk/proj", true, 0o2770
+	if p := probe(t, l, s); !strings.Contains(p.Blocked, "symbolic link") || p.SourceMissing {
+		t.Errorf("probe = %+v; want blocked by the link", p)
+	}
+	if err := (OS{}).EnsureShareSource(l, s); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+		t.Errorf("EnsureShareSource = %v; want the link refused", err)
+	}
+	if _, err := os.Lstat(filepath.Join(other, "proj")); !os.IsNotExist(err) {
+		t.Errorf("a folder was made through the link (%v)", err)
+	}
+}

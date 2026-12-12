@@ -7,8 +7,10 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/lesomnus/usersync/internal/cmd/config"
+	"github.com/lesomnus/usersync/internal/reconcile"
 	"github.com/lesomnus/usersync/internal/run"
 	"github.com/lesomnus/usersync/internal/samba"
 	"github.com/lesomnus/xli"
@@ -205,5 +207,79 @@ func TestCloseNarrowed(t *testing.T) {
 	_, failed, err = closeNarrowed(t.Context(), samba.NewSessions(fake), git, next, nil)
 	if err == nil || !slices.Equal(failed, []string{"carol", "dave"}) {
 		t.Errorf("failed = %v, err = %v", failed, err)
+	}
+}
+
+// Blocked shares are retried one interval after the cycle that left them, and
+// not at all once none is (usersync#39). Every cycle — a file change too —
+// pushes the retry an interval past itself, so retries never come closer than
+// that to any cycle.
+func TestShareRetrySchedule(t *testing.T) {
+	t0 := time.Date(2027, 1, 1, 9, 0, 0, 0, time.UTC)
+	if got := shareRetryAt(0, t0); !got.IsZero() {
+		t.Errorf("nothing blocked: retry at %s; want never", got)
+	}
+	retry := shareRetryAt(2, t0)
+	if want := t0.Add(time.Minute); !retry.Equal(want) || shareRetryInterval != time.Minute {
+		t.Errorf("retry at %s; want %s", retry, want)
+	}
+	for _, tc := range []struct {
+		at   time.Time
+		want bool
+	}{
+		{t0.Add(59 * time.Second), false},
+		{t0.Add(time.Minute), true},
+		{t0.Add(time.Hour), true},
+	} {
+		if got := due(retry, tc.at); got != tc.want {
+			t.Errorf("due at %s = %v; want %v", tc.at, got, tc.want)
+		}
+	}
+	if due(time.Time{}, t0.Add(100*365*24*time.Hour)) {
+		t.Error("the zero time came due")
+	}
+
+	// A change 30s in cycles, still blocked: the retry moves to a minute after
+	// it, not the minute after t0.
+	retry = shareRetryAt(2, t0.Add(30*time.Second))
+	if due(retry, t0.Add(time.Minute)) || !due(retry, t0.Add(90*time.Second)) {
+		t.Errorf("after a change cycle the retry is at %s", retry)
+	}
+}
+
+// A cycle that stopped before running any action learnt nothing about the
+// shares, and keeps their retries; one that ran says how many are blocked now.
+func TestKeepBlocked(t *testing.T) {
+	for _, tc := range []struct{ before, n, want int }{
+		{2, -1, 2},
+		{0, -1, 0},
+		{2, 0, 0},
+		{0, 3, 3},
+	} {
+		if got := keepBlocked(tc.before, tc.n); got != tc.want {
+			t.Errorf("keepBlocked(%d,%d) = %d; want %d", tc.before, tc.n, got, tc.want)
+		}
+	}
+}
+
+// Blocked is what a run left unmounted: each share-blocked notice, and each
+// mount that failed. A mount that worked, an unmount, or a failure elsewhere
+// is not.
+func TestSharesLeftBlocked(t *testing.T) {
+	boom := errors.New("boom")
+	actions := []reconcile.Action{
+		{Kind: reconcile.ShareBlocked, Name: "b/x"},
+		{Kind: reconcile.CreateShareSource, Name: "a/p"},
+		{Kind: reconcile.MountShare, Name: "b/p"},
+		{Kind: reconcile.MountShare, Name: "b/q"},
+		{Kind: reconcile.UnmountShare, Name: "b/old"},
+		{Kind: reconcile.CreateUser, Name: "alice"},
+	}
+	results := []error{nil, boom, boom, nil, boom, boom}
+	if got := sharesLeftBlocked(actions, results); got != 2 {
+		t.Errorf("sharesLeftBlocked = %d; want 2 (one notice, one failed mount)", got)
+	}
+	if got := sharesLeftBlocked(actions[2:4], []error{nil, nil}); got != 0 {
+		t.Errorf("all mounted: %d blocked", got)
 	}
 }

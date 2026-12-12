@@ -1,6 +1,7 @@
 package reconcile
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -52,7 +53,7 @@ func shareSteps(as []Action) []shareStep {
 	var out []shareStep
 	for _, a := range as {
 		switch a.Kind {
-		case MountShare, UnmountShare, ShareBlocked, SetGroupReaders:
+		case MountShare, UnmountShare, ShareBlocked, SetGroupReaders, CreateShareSource:
 			out = append(out, shareStep{a.Kind, a.Name})
 		}
 	}
@@ -164,6 +165,100 @@ func TestSharesStepAsideForTheReceiversViews(t *testing.T) {
 	got = shareSteps(Reconcile(ro, s, cls()))
 	if want := []shareStep{{SetGroupReaders, "team-b"}}; !reflect.DeepEqual(got, want) {
 		t.Errorf("a view to take away:\n got %v\nwant %v", got, want)
+	}
+}
+
+// createRoster is shareRoster with `create: true`, and team-a at the given
+// anonymous level.
+func createRoster(anon roster.Anonymous) *roster.Roster {
+	ro := shareRoster(nil)
+	ro.Groups[0].Anonymous = anon
+	ro.Groups[0].Shares[0].Create = true
+	return ro
+}
+
+// A `create` share whose folder is missing (usersync#39): the folder is made,
+// then mounted, in that order, and only when the probe found it missing. A
+// blocked share stays blocked — `create` makes a folder, not a way past a
+// non-empty point or a link.
+func TestShareCreate(t *testing.T) {
+	const key = "team-b/collab/proj"
+	now := time.Date(2027, 1, 1, 0, 0, 0, 0, kst)
+	for _, tc := range []struct {
+		what  string
+		probe map[string]state.Share
+		want  []shareStep
+	}{
+		{"missing: make it, then mount", map[string]state.Share{key: {SourceMissing: true}},
+			[]shareStep{{CreateShareSource, "team-a/proj"}, {MountShare, key}}},
+		{"there already: just mount", nil,
+			[]shareStep{{MountShare, key}}},
+		{"mounted and correct: nothing", map[string]state.Share{key: {Mounted: true, Correct: true}},
+			nil},
+		{"a stale mount of a folder since deleted: down, make, mount", map[string]state.Share{key: {Mounted: true, SourceMissing: true}},
+			[]shareStep{{UnmountShare, key}, {CreateShareSource, "team-a/proj"}, {MountShare, key}}},
+		{"blocked: still only a notice", map[string]state.Share{key: {Blocked: "is a symbolic link"}},
+			[]shareStep{{ShareBlocked, key}}},
+	} {
+		got := shareSteps(Reconcile(createRoster(roster.AnonNone), shareState(now, tc.probe), cls()))
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s:\n got %v\nwant %v", tc.what, got, tc.want)
+		}
+	}
+
+	// Past its date nothing is made.
+	ro := createRoster(roster.AnonNone)
+	ro.Groups[0].Shares[0].Until = date("2026-12-31")
+	if got := shareSteps(Reconcile(ro, shareState(now, map[string]state.Share{key: {SourceMissing: true}}), cls())); got != nil {
+		t.Errorf("an expired share: %v; want nothing", got)
+	}
+}
+
+// The folder is made as the giver's team folder is: root:<giver> and the mode
+// Anonymous.FolderPerm gives that group, setgid included.
+func TestShareCreateCarriesTheGiversFolderMode(t *testing.T) {
+	now := time.Date(2027, 1, 1, 0, 0, 0, 0, kst)
+	for anon, perm := range map[roster.Anonymous]uint32{
+		roster.AnonNone:  0o2770,
+		roster.AnonRead:  0o2775,
+		roster.AnonWrite: 0o2777,
+	} {
+		got := Reconcile(createRoster(anon), shareState(now, map[string]state.Share{"team-b/collab/proj": {SourceMissing: true}}), cls())
+		var a *Action
+		for i := range got {
+			if got[i].Kind == CreateShareSource {
+				a = &got[i]
+			}
+		}
+		if a == nil || a.Share == nil {
+			t.Fatalf("%s: no create-share-source in %v", anon, kinds(got))
+		}
+		if a.Name != "team-a/proj" || a.GID != 7001 || a.DirPerm != perm || a.Kind.Class() != Change {
+			t.Errorf("%s: action = %+v", anon, a)
+		}
+		if s := *a.Share; !s.Create || s.SourcePerm != perm || s.OwnerGID != 7001 || s.Path != "proj" {
+			t.Errorf("%s: share = %+v", anon, s)
+		}
+		if want := fmt.Sprintf("root:team-a %04o", perm); !strings.Contains(a.Reason, want) {
+			t.Errorf("%s: reason %q does not say %q", anon, a.Reason, want)
+		}
+	}
+	// A share without `create` carries no mode, and the probe asks it for none.
+	for _, s := range Shares(shareRoster(nil)) {
+		if s.Create || s.SourcePerm != 0 {
+			t.Errorf("a share without create: %+v", s)
+		}
+	}
+}
+
+// Without a mount table a `create` share is asked to be made too: making it
+// touches only what is missing, and MountShare checks again.
+func TestSharesUnknownCreate(t *testing.T) {
+	s := shareState(time.Date(2027, 1, 1, 0, 0, 0, 0, kst), nil)
+	s.SharesKnown = false
+	got := shareSteps(Reconcile(createRoster(roster.AnonNone), s, cls()))
+	if want := []shareStep{{CreateShareSource, "team-a/proj"}, {MountShare, "team-b/collab/proj"}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v; want %v", got, want)
 	}
 }
 

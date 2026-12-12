@@ -118,6 +118,11 @@ func (f fakeFS) ReadShares(fsops.ViewLayout, []fsops.Share) (map[string]fsops.Sh
 	return nil, nil
 }
 
+func (f fakeFS) EnsureShareSource(l fsops.ViewLayout, s fsops.Share) error {
+	*f.log = append(*f.log, fmt.Sprintf("ShareSource(%s,%s:%d,%o)", s.Source(l.Groups), s.Owner, s.OwnerGID, s.SourcePerm))
+	return nil
+}
+
 func (f fakeFS) MountShare(l fsops.ViewLayout, s fsops.Share) error {
 	*f.log = append(*f.log, fmt.Sprintf("MountShare(%s,%s:%d,%s:%d)", s.Source(l.Groups), s.Owner, s.OwnerGID, s.Point(l.Groups), s.ToGID))
 	return nil
@@ -345,16 +350,19 @@ func (f fakeProvider) SetGroupAdmins(_ context.Context, group string, admins []s
 }
 
 // Shares are mounts, so the web pod (PosixOnly) makes its own exactly as the SMB
-// pod does; a blocked share is a notice and runs nothing.
+// pod does, and makes a `create` share's missing folder as the SMB pod would
+// (usersync#39); a blocked share is a notice and runs nothing.
 func TestShareActionsRunInBothPods(t *testing.T) {
-	share := fsops.Share{Owner: "team-a", OwnerGID: 10001, Path: "proj", To: "team-b", ToGID: 10002, At: "collab/proj"}
+	share := fsops.Share{Owner: "team-a", OwnerGID: 10001, Path: "proj", To: "team-b", ToGID: 10002, At: "collab/proj", Create: true, SourcePerm: 0o2775}
 	acts := []reconcile.Action{
 		{Kind: reconcile.UnmountShare, Name: "team-c/old", GID: 10003},
+		{Kind: reconcile.CreateShareSource, Name: share.SourceKey(), GID: 10001, DirPerm: 0o2775, Share: &share},
 		{Kind: reconcile.MountShare, Name: share.Key(), GID: 10002, Share: &share},
 		{Kind: reconcile.ShareBlocked, Name: "team-c/x", GID: 10003, Reason: "not empty"},
 	}
 	want := []string{
 		"UnmountShare(/research/groups,team-c/old)",
+		"ShareSource(/research/groups/team-a/proj,team-a:10001,2775)",
 		"MountShare(/research/groups/team-a/proj,team-a:10001,/research/groups/team-b/collab/proj:10002)",
 	}
 	for _, posixOnly := range []bool{false, true} {

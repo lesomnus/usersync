@@ -18,6 +18,7 @@ func TestExplainShares(t *testing.T) {
 		{Name: "team-a", GID: 10001, Shares: []roster.Share{
 			{Path: "proj", To: "team-b", At: "collab/proj", Until: &until},
 			{Path: "old", To: "team-c", At: "old"},
+			{Path: "new", To: "team-c", At: "new", Create: true},
 		}},
 		{Name: "team-b", GID: 10002},
 		{Name: "team-c", GID: 10003},
@@ -26,11 +27,12 @@ func TestExplainShares(t *testing.T) {
 	probes := map[string]fsops.ShareProbe{
 		"team-b/collab/proj": {Mounted: true, Correct: true},
 		"team-c/old":         {Blocked: "the folder to share /srv/g/team-a/old does not exist"},
+		"team-c/new":         {SourceMissing: true},
 	}
 	now := time.Date(2027, 3, 31, 12, 0, 0, 0, time.UTC)
 
 	lends, receives := explainShares(ro, l, "team-a", probes, now)
-	if len(lends) != 2 || len(receives) != 0 {
+	if len(lends) != 3 || len(receives) != 0 {
 		t.Fatalf("team-a lends %v, receives %v", lends, receives)
 	}
 	p := lends[0]
@@ -39,6 +41,9 @@ func TestExplainShares(t *testing.T) {
 	}
 	if s := shareStatus(lends[1]); !strings.Contains(s, "does not exist") {
 		t.Errorf("a blocked share reads %q", s)
+	}
+	if s := shareStatus(lends[2]); !lends[2].Missing || !strings.Contains(s, "next apply makes it") {
+		t.Errorf("a create share whose folder is missing reads %q", s)
 	}
 
 	_, receives = explainShares(ro, l, "team-b", probes, now)

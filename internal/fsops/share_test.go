@@ -1,6 +1,7 @@
 package fsops
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -190,9 +191,9 @@ func TestMountShareCommands(t *testing.T) {
 	root, l := shareFixture(t, nil)
 	mkdirs(t, root, "teams/a/proj", "teams/b")
 	log := fakeRun(t)
-	old := chownSharePoint
-	chownSharePoint = func(*os.File, uint32) error { return nil }
-	defer func() { chownSharePoint = old }()
+	old := chownMade
+	chownMade = func(*os.File, uint32) error { return nil }
+	defer func() { chownMade = old }()
 
 	s := share("proj", "collab/proj")
 	err := OS{}.MountShare(l, s)
@@ -282,5 +283,203 @@ func TestUnmountShare(t *testing.T) {
 	}
 	if len(*log) != 0 {
 		t.Errorf("ran %q", *log)
+	}
+}
+
+// createShare is share() with `create`, made as a private team folder is.
+func createShare(path, at string) Share {
+	s := share(path, at)
+	s.Create, s.SourcePerm = true, 0o2770
+	return s
+}
+
+// A `create` share whose folder is missing is not blocked: it is SourceMissing,
+// for as many components as are missing. What blocks any share still blocks
+// it — a link on the way, a point with files in it, no giver's folder at all.
+func TestReadSharesCreate(t *testing.T) {
+	root, l := shareFixture(t, nil)
+	mkdirs(t, root, "teams/a/data", "teams/a/there", "teams/b/full", "teams/c", "views")
+	if err := os.WriteFile(filepath.Join(root, "teams/b/full/x"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "teams/c"), filepath.Join(root, "teams/a/lnk")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "teams/a/file"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	noOwner := createShare("p", "q")
+	noOwner.Owner = "gone"
+
+	for _, tc := range []struct {
+		s       Share
+		missing bool
+		blocked string
+	}{
+		{createShare("proj", "p1"), true, ""},
+		{createShare("data/new/deep", "p2"), true, ""},
+		{createShare("there", "p3"), false, ""},
+		{share("proj", "p4"), false, "does not exist"},
+		{createShare("proj", "full"), false, "not empty"},
+		{createShare("lnk/new", "p5"), false, "symbolic link"},
+		{createShare("file/new", "p6"), false, "not a directory"},
+		{noOwner, false, "does not exist"},
+	} {
+		got, err := OS{}.ReadShares(l, []Share{tc.s})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := got[tc.s.Key()]
+		if p.SourceMissing != tc.missing || p.Mounted || p.Correct ||
+			(tc.blocked == "" && p.Blocked != "") || !strings.Contains(p.Blocked, tc.blocked) {
+			t.Errorf("%s from %s: %+v; want missing=%v blocked~%q", tc.s.Key(), tc.s.SourceKey(), p, tc.missing, tc.blocked)
+		}
+	}
+}
+
+// chownLog replaces chownMade with a recorder for the duration of a test.
+func chownLog(t *testing.T) *[]string {
+	t.Helper()
+	var log []string
+	old := chownMade
+	chownMade = func(f *os.File, gid uint32) error {
+		log = append(log, fmt.Sprintf("%s:%d", f.Name(), gid))
+		return nil
+	}
+	t.Cleanup(func() { chownMade = old })
+	return &log
+}
+
+func modeOf(t *testing.T, p string) os.FileMode {
+	t.Helper()
+	fi, err := os.Lstat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Mode() & (os.ModePerm | os.ModeSetgid)
+}
+
+// The folder and every missing directory on the way are made as the giver's
+// team folder is — owned by its gid, its mode, setgid — and a directory that is
+// already there is left exactly as it is: not chowned, not chmodded.
+func TestEnsureShareSource(t *testing.T) {
+	root, l := shareFixture(t, nil)
+	mkdirs(t, root, "teams/a/data", "teams/b")
+	data := filepath.Join(l.Groups, "a/data")
+	if err := os.Chmod(data, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	chowned := chownLog(t)
+
+	s := createShare("data/raw/2027", "raw")
+	s.SourcePerm = 0o2775 // the giver grants anonymous read
+	if err := (OS{}).EnsureShareSource(l, s); err != nil {
+		t.Fatal(err)
+	}
+	made := []string{filepath.Join(l.Groups, "a/data/raw"), filepath.Join(l.Groups, "a/data/raw/2027")}
+	if want := []string{made[0] + ":10001", made[1] + ":10001"}; !reflect.DeepEqual(*chowned, want) {
+		t.Errorf("chowned %q; want %q", *chowned, want)
+	}
+	for _, d := range made {
+		if m := modeOf(t, d); m != 0o775|os.ModeSetgid {
+			t.Errorf("%s mode = %v; want %v", d, m, 0o775|os.ModeSetgid)
+		}
+	}
+	if m := modeOf(t, data); m != 0o750 {
+		t.Errorf("the existing %s became %v; it is not ours to chmod", data, m)
+	}
+
+	// Again, and as the other pod racing to the same tree would find it: every
+	// directory exists (EEXIST), nothing is chowned, nothing changes.
+	if err := os.Chmod(made[1], 0o700); err != nil {
+		t.Fatal(err)
+	}
+	*chowned = nil
+	if err := (OS{}).EnsureShareSource(l, s); err != nil {
+		t.Fatalf("again: %v", err)
+	}
+	if len(*chowned) != 0 {
+		t.Errorf("chowned %q on a second run", *chowned)
+	}
+	if m := modeOf(t, made[1]); m != 0o700 {
+		t.Errorf("an existing folder was chmodded to %v", m)
+	}
+
+	// And the probe now finds a folder to lend.
+	got, err := OS{}.ReadShares(l, []Share{s})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := got[s.Key()]; p.SourceMissing || p.Blocked != "" {
+		t.Errorf("after making it: %+v", p)
+	}
+}
+
+// A link anywhere on the way is refused, as for any share, and nothing is made
+// where it points; so is a file, a giver with no folder, and a share that does
+// not say create.
+func TestEnsureShareSourceRefuses(t *testing.T) {
+	root, l := shareFixture(t, nil)
+	mkdirs(t, root, "teams/a", "teams/c", "elsewhere")
+	if err := os.Symlink(filepath.Join(root, "teams/c"), filepath.Join(l.Groups, "a/lnk")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "teams/c/nothing"), filepath.Join(l.Groups, "a/dangling")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(l.Groups, "a/file"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "elsewhere"), filepath.Join(l.Groups, "d")); err != nil {
+		t.Fatal(err)
+	}
+	chowned := chownLog(t)
+
+	linkedOwner := createShare("p", "p")
+	linkedOwner.Owner = "d"
+	noOwner := createShare("p", "p")
+	noOwner.Owner = "gone"
+	for _, tc := range []struct {
+		s    Share
+		want string
+	}{
+		{createShare("lnk/new", "p"), "symbolic link"},
+		{createShare("lnk", "p"), "symbolic link"},
+		{createShare("dangling", "p"), "symbolic link"},
+		{createShare("file/new", "p"), "not a directory"},
+		{linkedOwner, "symbolic link"},
+		{noOwner, "does not exist"},
+		{share("new", "p"), "not one to create"},
+	} {
+		err := (OS{}).EnsureShareSource(l, tc.s)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v; want an error mentioning %q", tc.s.SourceKey(), err, tc.want)
+		}
+	}
+	if len(*chowned) != 0 {
+		t.Errorf("chowned %q", *chowned)
+	}
+	for _, p := range []string{"teams/c/new", "teams/c/nothing", "elsewhere/p", "teams/a/new"} {
+		if _, err := os.Lstat(filepath.Join(root, p)); !os.IsNotExist(err) {
+			t.Errorf("%s was made (%v)", p, err)
+		}
+	}
+}
+
+// MountShare does not make the folder itself, and runs nothing while it is
+// missing: create-share-source is its own step, shown in the plan.
+func TestMountShareMissingCreateSourceRunsNothing(t *testing.T) {
+	root, l := shareFixture(t, nil)
+	mkdirs(t, root, "teams/a", "teams/b")
+	log := fakeRun(t)
+	err := (OS{}).MountShare(l, createShare("proj", "p"))
+	if err == nil || !strings.Contains(err.Error(), "does not exist") {
+		t.Errorf("MountShare = %v; want the missing folder reported", err)
+	}
+	if len(*log) != 0 {
+		t.Errorf("ran %q", *log)
+	}
+	if _, err := os.Lstat(filepath.Join(l.Groups, "a/proj")); !os.IsNotExist(err) {
+		t.Errorf("MountShare made the folder (%v)", err)
 	}
 }

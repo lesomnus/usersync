@@ -183,6 +183,7 @@ groups:
         to: team-b          # 받는 팀 — 선언된 그룹, 자기 자신 불가
         at: collab/proj     # <groups>/team-b/collab/proj   (B 폴더 기준 상대 경로)
         until: 2027-03-31   # 선택. 이 날짜까지(포함), 서버 타임존 기준
+        create: true        # 선택. <groups>/team-a/proj 가 없으면 만든다
   - { name: team-b, gid: 10002 }
 ```
 ```sh
@@ -200,6 +201,8 @@ B 멤버는 그룹 모드 비트로 읽고 쓰고, B 가 만든 파일은 **디�
 
 알아둘 것:
 - `at` 이 없으면 만든다(`2770 root:team-b`, 중간 디렉터리도). 이미 있는데 **비어 있지 않으면 마운트하지 않는다**(B 의 파일을 가리게 되므로) — `share-blocked` 알림으로 남기고 나머지는 계속한다. `path` 가 없을 때, 경로 중간에 심볼릭 링크가 있을 때도 같다.
+- **`create: true`**(기본 false, usersync#39): `path` 가 없으면 막지 않고 **만든다**. 중간 디렉터리도 A 폴더 안이면 같이 만든다. 소유와 모드는 A 의 팀 폴더와 같다 — `root:team-a`, 그 그룹 폴더의 모드(`2770`, `anonymous` 면 `2775`/`2777`), setgid 포함. 그다음 평소처럼 마운트한다. `plan` 에는 `mount-share` 앞에 `+ create-share-source team-a/proj gid=10001 (… make it root:team-a 2770 …)` 로 나온다. **이미 있는 폴더는 건드리지 않는다**(chown·chmod 없음, walk 없음). 경로의 심볼릭 링크는 여전히 거부한다. 두 파드 모두 만들 수 있고(`--nss-only` 도), 먼저 만들어진 것은 그대로 쓴다. A 의 팀 폴더 자체는 이 방식으로 만들지 않는다(그건 그룹 폴더다).
+- **막힌 공유는 다시 시도한다**: 막힌 공유(`create` 없이 `path` 가 없음, `at` 이 비어 있지 않음, 링크 등)가 하나라도 남으면 `watch` 는 파일 변경과 별도로 **1분마다** cycle 을 다시 돈다. 막힌 것이 없어지면 멈춘다. 손으로 폴더를 만들거나 파일을 옮기면 재시작 없이 붙는다. 어떤 cycle 이든 끝난 뒤 1분이 지나야 다음 재시도가 오므로 더 자주 돌지는 않는다.
 - `until` 이 지나거나 roster 에서 지우면 **lazy umount**(`umount -l`). 새 접근은 즉시 막히고 이미 열린 파일만 닫힐 때까지 동작한다. 마운트 지점(빈 디렉터리)은 남긴다. `watch` 는 가장 가까운 `until` 시각에 맞춰 한 번 더 돈다(`--interval` 이내).
 - 마운트는 네임스페이스 소속이라 SMB 파드와 웹 파드(`--nss-only`)가 **각자** 만든다. 재시작으로 사라져도 다음 cycle 이 다시 만들고, 그 사이에 roster 에서 빠진 공유는 다음 cycle 에 찾아서 내린다.
 - 검증(위반 시 roster 거부): `path`·`at` 은 비어 있지 않은 깨끗한 상대 경로(`.`·`..`·`.trash` 구성 요소 금지), `to` 는 선언된 다른 그룹이고 `anonymous` 가 아니어야 한다(세상에 열린 폴더 안에 붙으면 빌려준 폴더도 열린다). `at` 의 첫 구성 요소가 그룹 이름이면 거부(옛 reader 뷰 자리). 같은 팀의 `path` 끼리, 같은 받는 팀의 `at` 끼리, 한 팀이 빌려주는 `path` 와 받는 `at` 끼리 **포함 관계 금지**(같은 경로 포함). `all` 그룹은 받을 수 있고, `anonymous` 팀도 빌려줄 수 있다.
@@ -386,7 +389,7 @@ roster.yaml (git)        선언. 계정·그룹·uid/gid 는 여기서만
 - **reader 가 못 읽는다** — `usersync explain <팀>` 을 **그 서비스를 돌리는 컨테이너 안에서** 실행한다. 뷰는 마운트 네임스페이스 소속이라 밖에서 보면 원래 안 보인다. `NOT MOUNTED` 면 그 파드에서 `apply`(`--nss-only` 여도 된다)를 한 번 돌리면 된다.
 - **`mount read-only view ...: operation not permitted`** — `CAP_SYS_ADMIN` 이 없다. 컨테이너면 `privileged: true`.
 - **`refusing to mount a read-only view over ...: the directory is not empty`** — reader 그룹 폴더 안에 팀과 **같은 이름의 진짜 디렉터리**가 이미 있다. 마운트하면 그게 가려지므로 거부한다. 옮기거나 이름을 바꾼다.
-- **`share-blocked … is not empty`** — 공유를 붙일 `at` 에 이미 파일이 있다. 옮기거나 `at` 을 바꾼다. `… does not exist` 면 빌려줄 `path` 가 없는 것이다(A 쪽에서 만들면 다음 cycle 에 붙는다).
+- **`share-blocked … is not empty`** — 공유를 붙일 `at` 에 이미 파일이 있다. 옮기거나 `at` 을 바꾼다. `… does not exist` 면 빌려줄 `path` 가 없는 것이다(A 쪽에서 만들면 `watch` 가 1분 안에 다시 시도해 붙인다. 아예 usersync 가 만들게 하려면 `create: true`).
 - **공유가 안 보인다** — `usersync explain <팀>` 을 그 서비스를 돌리는 컨테이너 안에서 실행한다(뷰와 같은 이유). 만료(`until`)가 지났으면 `expired` 로 나온다.
 - **provider 자동탐지 실패** — `provider: auto`가 `useradd`→`adduser`→`pw` 순으로 찾는다. 없으면 `provider:`로 명시.
 - **`read overlay "…" (not falling back to the roster alone …)`** — overlay 파일이 있는데 못 읽는다(문법 오류·빈 파일·모르는 키). 일부러 git 만으로 돌지 않는 것이다(회수가 풀리므로). 파일을 고치거나, overlay 를 버릴 생각이면 파일을 **지운다**(없는 파일 = overlay 없음). `watch` 는 그동안 마지막 상태를 유지한다.

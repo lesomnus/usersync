@@ -39,7 +39,9 @@ func applyFlags() flg.Flags {
 // view is a mount, mounts are per mount namespace, and this pod's users read
 // through this pod's processes. Nobody can make it on their behalf. The share
 // mounts (usersync#35) are kept for the same reason, and so is the notice for a
-// share that cannot be mounted — this pod cannot serve it either.
+// share that cannot be mounted — this pod cannot serve it either. So is making
+// a `create` share's missing folder: the mount needs it, and either pod may be
+// the first to get there (usersync#39).
 func nssOnlyActions(in []reconcile.Action) []reconcile.Action {
 	out := make([]reconcile.Action, 0, len(in))
 	for _, a := range in {
@@ -48,7 +50,8 @@ func nssOnlyActions(in []reconcile.Action) []reconcile.Action {
 			reconcile.CreateUser, reconcile.CreateUserDisabled, reconcile.UpdateUserGroups,
 			reconcile.RefuseGroup, reconcile.OrphanGroup,
 			reconcile.RefuseUser, reconcile.OrphanUser, reconcile.ReservedPresent,
-			reconcile.MountShare, reconcile.UnmountShare, reconcile.ShareBlocked:
+			reconcile.MountShare, reconcile.UnmountShare, reconcile.ShareBlocked,
+			reconcile.CreateShareSource:
 			out = append(out, a)
 		}
 	}
@@ -97,7 +100,8 @@ func runApplyOnce(ctx context.Context, cmd *xli.Command, c *config.Config) error
 	if err != nil {
 		return err
 	}
-	return applyRoster(ctx, cmd, c, ro, skipped)
+	_, err = applyRoster(ctx, cmd, c, ro, skipped)
+	return err
 }
 
 // errRefusals is applyRoster's error when every action ran but the roster has
@@ -107,7 +111,12 @@ var errRefusals = errors.New("apply completed but roster contains refusals requi
 
 // applyRoster is runApplyOnce on a roster already loaded, so `watch` can load
 // once and use the same effective roster for apply, shares and sessions.
-func applyRoster(ctx context.Context, cmd *xli.Command, c *config.Config, ro *roster.Roster, skipped []roster.Skipped) error {
+//
+// blocked is how many shares the run left unmounted (sharesLeftBlocked), which
+// `watch` retries on its own clock (usersync#39). It is meaningful whenever
+// the actions ran, errors or not, and -1 when the run stopped before running
+// any (nothing was learnt about the shares).
+func applyRoster(ctx context.Context, cmd *xli.Command, c *config.Config, ro *roster.Roster, skipped []roster.Skipped) (blocked int, err error) {
 	cls := c.Classifier()
 	nssOnly, _ := flg.Get[bool](cmd, "nss-only")
 	warnSkipped(cmd, skipped)
@@ -115,7 +124,7 @@ func applyRoster(ctx context.Context, cmd *xli.Command, c *config.Config, ro *ro
 	runner := run.Exec{}
 	p, s, err := backends(c, runner)
 	if err != nil {
-		return err
+		return -1, err
 	}
 	// In NSS-only mode the SMB server owns quota, so no backend is built or probed
 	// here regardless of what the config declares — the web pod has no reason to
@@ -130,7 +139,7 @@ func applyRoster(ctx context.Context, cmd *xli.Command, c *config.Config, ro *ro
 	if !nssOnly {
 		qc, err = quotaController(c, runner)
 		if err != nil {
-			return err
+			return -1, err
 		}
 		if err := qc.Probe(ctx); err != nil {
 			if !errors.Is(err, quota.ErrUnsupported) {
@@ -152,7 +161,7 @@ func applyRoster(ctx context.Context, cmd *xli.Command, c *config.Config, ro *ro
 		SmbOptional: nssOnly,
 	})
 	if err != nil {
-		return err
+		return -1, err
 	}
 
 	actions := reconcile.Reconcile(ro, actual, cls)
@@ -170,7 +179,7 @@ func applyRoster(ctx context.Context, cmd *xli.Command, c *config.Config, ro *ro
 	if !nssOnly && needsSeed(actions) {
 		der, err = deriver(c)
 		if err != nil {
-			return err
+			return -1, err
 		}
 	}
 
@@ -187,6 +196,7 @@ func applyRoster(ctx context.Context, cmd *xli.Command, c *config.Config, ro *ro
 	}
 	results, applyErr := d.Apply(ctx, actions)
 	res.Errors = results // report reflects what actually happened
+	blocked = sharesLeftBlocked(actions, results)
 
 	if jsonRequested(cmd) {
 		_ = report.JSON(cmd, res)
@@ -195,12 +205,29 @@ func applyRoster(ctx context.Context, cmd *xli.Command, c *config.Config, ro *ro
 	}
 
 	if applyErr != nil {
-		return fmt.Errorf("apply: %w", applyErr)
+		return blocked, fmt.Errorf("apply: %w", applyErr)
 	}
 	if report.ExitCode(res) != 0 {
-		return errRefusals
+		return blocked, errRefusals
 	}
-	return nil
+	return blocked, nil
+}
+
+// sharesLeftBlocked counts the shares a run left unmounted: each one reported
+// blocked (a missing folder without `create`, a point with files in it, a
+// link in the way), and each whose mount or folder-making failed. results is
+// index-aligned with actions, as Deps.Apply returns it.
+func sharesLeftBlocked(actions []reconcile.Action, results []error) int {
+	n := 0
+	for i, a := range actions {
+		switch {
+		case a.Kind == reconcile.ShareBlocked:
+			n++
+		case a.Kind == reconcile.MountShare && i < len(results) && results[i] != nil:
+			n++
+		}
+	}
+	return n
 }
 
 // needsSeed reports whether any action will DERIVE a password (i.e. register a

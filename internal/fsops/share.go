@@ -30,6 +30,12 @@ type Share struct {
 	To       string // the group it is lent to
 	ToGID    uint32
 	At       string // where it appears, relative to <groups>/<To>
+
+	// Create says the folder lent may be made when it is missing (usersync#39),
+	// each missing directory as SourcePerm root:<OwnerGID>: the mode of the
+	// giver's team folder (Anonymous.FolderPerm, setgid folded in as 0o2000).
+	Create     bool
+	SourcePerm uint32
 }
 
 // Source is the folder lent: <groups>/<owner>/<path>.
@@ -39,6 +45,9 @@ func (s Share) Source(groups string) string { return filepath.Join(groups, s.Own
 // path itself from the roster (teams/<to>/<at>), so this is not usersync's to
 // move.
 func (s Share) Point(groups string) string { return filepath.Join(groups, s.To, s.At) }
+
+// SourceKey names the folder lent relative to the group root, "<owner>/<path>".
+func (s Share) SourceKey() string { return path.Join(s.Owner, s.Path) }
 
 // Key names the share by its mountpoint relative to the group root, "<to>/<at>".
 // A mountpoint holds one share at most (the roster refuses nesting ats), so it
@@ -59,6 +68,11 @@ type ShareProbe struct {
 	// every other share, view and account from converging. It is reported, and
 	// tried again next cycle.
 	Blocked string
+	// SourceMissing: the folder to lend (or a directory on the way to it inside
+	// the giver's folder) does not exist, the share says `create`, and nothing
+	// else stands in the way. Making it (EnsureShareSource) is the first step
+	// of mounting it. Never set together with Blocked.
+	SourceMissing bool
 }
 
 // shareMountOpts is the option string of a share mount: the idmapping and
@@ -159,11 +173,22 @@ func probeShare(groups string, s Share, top map[string]string) ShareProbe {
 		}
 		p.Mounted = true
 	}
-	if why := checkShareSource(groups, s); why != "" {
+	why, missing := checkShareSource(groups, s)
+	if why != "" {
 		// A share whose folder is gone is not remounted, and if one is still up
 		// (holding a deleted directory, or a path someone has since replaced)
 		// it is not Correct either, so it comes down.
 		p.Blocked = why
+		return p
+	}
+	if missing {
+		// Nothing to lend yet, and the share says to make it. A mount still up
+		// holds a deleted directory and is not Correct; it comes down first, and
+		// MountShare checks the point then.
+		if !p.Mounted {
+			p.Blocked = checkSharePoint(groups, s)
+		}
+		p.SourceMissing = p.Blocked == ""
 		return p
 	}
 	if p.Mounted {
@@ -181,18 +206,28 @@ func probeShare(groups string, s Share, top map[string]string) ShareProbe {
 // a member who replaced proj with a link to another team's folder would
 // otherwise have usersync lend that folder, as root, under their own team's
 // mapping.
-func checkShareSource(groups string, s Share) string {
+//
+// For a share that says `create`, a component that does not exist is not a
+// reason: missing reports it, and every component after it is missing too. The
+// giver's own folder is not made here — it is the group folder, and whoever
+// owns the folders makes it.
+func checkShareSource(groups string, s Share) (why string, missing bool) {
 	dir := filepath.Join(groups, s.Owner)
 	if why := realDir(dir, "the lending group's folder"); why != "" {
-		return why
+		return why, false
 	}
 	for _, c := range strings.Split(s.Path, "/") {
 		dir = filepath.Join(dir, c)
+		if s.Create {
+			if _, err := os.Lstat(dir); os.IsNotExist(err) {
+				return "", true
+			}
+		}
 		if why := realDir(dir, "the folder to share"); why != "" {
-			return why
+			return why, false
 		}
 	}
-	return ""
+	return "", false
 }
 
 // checkSharePoint says why the share cannot be mounted at its point, or "".
@@ -302,6 +337,10 @@ func (o OS) MountShare(l ViewLayout, s Share) error {
 		return nil
 	case p.Blocked != "":
 		return fmt.Errorf("share %s: %s", s.Key(), p.Blocked)
+	case p.SourceMissing:
+		// Asked for by the reconciler only after create-share-source; the folder
+		// was removed in between, or that step failed.
+		return fmt.Errorf("share %s: %s does not exist", s.Key(), s.Source(l.Groups))
 	}
 
 	spec, err := idmapSpec(s.OwnerGID, s.ToGID)
@@ -348,9 +387,10 @@ func (o OS) MountShare(l ViewLayout, s Share) error {
 // receiving team, which is what it should be.
 const sharePointMode = 0o770 | os.ModeSetgid
 
-// chownSharePoint gives a directory ensureSharePoint made to root and the
-// receiving group. A variable so the rest can be tested without root.
-var chownSharePoint = func(f *os.File, gid uint32) error { return f.Chown(0, int(gid)) }
+// chownMade gives a directory usersync just made for a share — on the way to a
+// mountpoint, or a lent folder it was told to create — to root and a group. A
+// variable so the rest can be tested without root.
+var chownMade = func(f *os.File, gid uint32) error { return f.Chown(0, int(gid)) }
 
 // ensureSharePoint makes the missing directories on the way to s's mountpoint,
 // each sharePointMode, and checks once more that the point is an empty
@@ -393,10 +433,92 @@ func ownSharePoint(dir string, gid uint32) error {
 		return err
 	}
 	defer f.Close()
-	if err := chownSharePoint(f, gid); err != nil {
+	if err := chownMade(f, gid); err != nil {
 		return err
 	}
 	return f.Chmod(sharePointMode)
+}
+
+// EnsureShareSource makes the folder a `create` share lends, and every missing
+// directory on the way to it inside the giver's folder (usersync#39). Each one
+// it makes is root:<OwnerGID> with SourcePerm — what the giver's team folder
+// is — so it is a folder of the giving team like any other. One that exists is
+// taken as it is: never chowned, never chmodded, never looked inside. The cost
+// is at most one mkdir per component of `path`.
+//
+// The walk goes by descriptor, each step opened without following a link: the
+// tree is written by the giving team's members, and a directory swapped for a
+// link between a check and a mkdir would otherwise have root make a folder of
+// that team's somewhere else. A link, or something not a directory, anywhere on
+// the way is refused, as checkShareSource refuses it.
+//
+// Both pods may do this at once on one volume: a mkdir that finds the directory
+// already there (EEXIST) takes it as made, and does not chown it.
+func (o OS) EnsureShareSource(l ViewLayout, s Share) error {
+	if !s.Create {
+		return fmt.Errorf("share %s: %s is not one to create", s.Key(), s.SourceKey())
+	}
+	dir := filepath.Join(l.Groups, s.Owner)
+	f, err := openDirNoFollow(dir, "the lending group's folder")
+	if err != nil {
+		return err
+	}
+	defer func() { f.Close() }()
+	for _, c := range strings.Split(s.Path, "/") {
+		dir = filepath.Join(dir, c)
+		made := true
+		if err := syscall.Mkdirat(int(f.Fd()), c, 0o700); err != nil {
+			if !errors.Is(err, syscall.EEXIST) {
+				return &os.PathError{Op: "mkdir", Path: dir, Err: err}
+			}
+			made = false
+		}
+		next, err := openDirAt(f, c, dir)
+		if err != nil {
+			return err
+		}
+		f.Close()
+		f = next
+		if made {
+			if err := chownMade(f, s.OwnerGID); err != nil {
+				return err
+			}
+			if err := f.Chmod(fileMode(s.SourcePerm)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// openDirNoFollow opens p, a directory, refusing it if it is a link.
+func openDirNoFollow(p, what string) (*os.File, error) {
+	fd, err := syscall.Open(p, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, notADir(p, what, err)
+	}
+	return os.NewFile(uintptr(fd), p), nil
+}
+
+// openDirAt opens the directory name inside dir, refusing a link.
+func openDirAt(dir *os.File, name, p string) (*os.File, error) {
+	fd, err := syscall.Openat(int(dir.Fd()), name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, notADir(p, "the folder to share", err)
+	}
+	return os.NewFile(uintptr(fd), p), nil
+}
+
+// notADir words a failed no-follow open of a directory the way realDir does.
+// The open has already refused; the lstat here only says why (a link meets
+// O_DIRECTORY before O_NOFOLLOW, so the error alone reads ENOTDIR for both).
+func notADir(p, what string, err error) error {
+	if errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOENT) {
+		if why := realDir(p, what); why != "" {
+			return errors.New(why)
+		}
+	}
+	return &os.PathError{Op: "open", Path: p, Err: err}
 }
 
 // UnmountShare takes down the share mounted at <groups>/<key>. Nothing mounted

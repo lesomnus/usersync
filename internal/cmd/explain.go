@@ -174,6 +174,9 @@ type shareExplain struct {
 	Mounted bool `json:"mounted"`
 	// Blocked is why it cannot be mounted, when it cannot.
 	Blocked string `json:"blocked,omitempty"`
+	// Missing: the folder does not exist yet and the share says `create`, so
+	// the next apply makes it and mounts it (usersync#39).
+	Missing bool `json:"missing,omitempty"`
 }
 
 // explainShares lists the shares group lends and receives, each with its mount
@@ -193,6 +196,7 @@ func explainShares(ro *roster.Roster, l fsops.ViewLayout, group string, probes m
 			Expired: s.Expired(now),
 			Mounted: p.Correct,
 			Blocked: p.Blocked,
+			Missing: p.SourceMissing,
 		}
 		if s.Until != nil {
 			e.Until = s.Until.String()
@@ -217,6 +221,8 @@ func shareStatus(s shareExplain) string {
 		return "mounted"
 	case s.Blocked != "":
 		return "NOT MOUNTED — " + s.Blocked
+	case s.Missing:
+		return "NOT MOUNTED — the folder does not exist yet; the next apply makes it (create: true) and mounts it"
 	default:
 		return "NOT MOUNTED — nobody in the receiving group can reach it from here"
 	}

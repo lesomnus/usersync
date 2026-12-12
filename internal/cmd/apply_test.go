@@ -16,7 +16,8 @@ import (
 // argued: a reader view is a mount, and a mount exists only in the namespace
 // that made it. The SMB server cannot make this pod's views, so leaving it out
 // would mean readers can see the folder over SMB and not over the web. Share
-// mounts (usersync#35) are kept for the same reason.
+// mounts (usersync#35) are kept for the same reason, and so is making a `create`
+// share's folder, which the mount needs (usersync#39).
 func TestNSSOnlyActionsKeepsPosixDropsShared(t *testing.T) {
 	kept := []reconcile.Kind{
 		reconcile.CreateGroup, reconcile.SetGroupAdmins, reconcile.SetGroupReaders,
@@ -24,6 +25,7 @@ func TestNSSOnlyActionsKeepsPosixDropsShared(t *testing.T) {
 		reconcile.RefuseGroup, reconcile.OrphanGroup,
 		reconcile.RefuseUser, reconcile.OrphanUser, reconcile.ReservedPresent,
 		reconcile.MountShare, reconcile.UnmountShare, reconcile.ShareBlocked,
+		reconcile.CreateShareSource,
 	}
 	dropped := []reconcile.Kind{
 		reconcile.AddSmb, reconcile.EnableUser,

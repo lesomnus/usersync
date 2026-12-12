@@ -17,6 +17,7 @@ import (
 //	        to: B               # the group it is lent to
 //	        at: collab/proj     # <groups>/B/collab/proj, where B finds it
 //	        until: 2027-03-31   # optional; the last day it is lent, inclusive
+//	        create: true        # optional; make <groups>/A/proj if it is missing
 //
 // The grant is a MOUNT, the same id-mapped bind a reader view is, without `ro`
 // and narrowed to the subdirectory: A's gid appears as B's inside it, so B's
@@ -43,6 +44,13 @@ type Share struct {
 	// Until is the last day of the loan, inclusive, in the server's local time.
 	// Absent means until the declaration is removed.
 	Until *Date `yaml:"until,omitempty"`
+	// Create makes the folder lent when it does not exist (usersync#39), and
+	// any missing directory on the way to it inside the giver's folder, each
+	// as the giver's team folder is: root:<giver>, Anonymous.FolderPerm of the
+	// giver (setgid included). A directory that exists is never chowned or
+	// chmodded, so this only ever makes a few empty directories. Without it a
+	// missing folder blocks the share until somebody makes it.
+	Create bool `yaml:"create,omitempty"`
 }
 
 // Expired reports whether the loan is over at now: from the first instant AFTER

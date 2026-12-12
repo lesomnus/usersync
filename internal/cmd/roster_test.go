@@ -254,7 +254,7 @@ func TestRosterViewShares(t *testing.T) {
     gid: 10001
     shares:
       - { path: proj, to: team-b, at: collab/proj, until: 2027-03-31 }
-      - { path: data/raw, to: team-b, at: raw }
+      - { path: data/raw, to: team-b, at: raw, create: true }
   - name: team-b
     gid: 10002
 `, "")
@@ -268,7 +268,7 @@ func TestRosterViewShares(t *testing.T) {
 	if err := json.Unmarshal(b, &got); err != nil {
 		t.Fatal(err)
 	}
-	const want = `[{"path":"proj","to":"team-b","at":"collab/proj","until":"2027-04-01T00:00:00+09:00"},{"path":"data/raw","to":"team-b","at":"raw"}]`
+	const want = `[{"path":"proj","to":"team-b","at":"collab/proj","until":"2027-04-01T00:00:00+09:00"},{"path":"data/raw","to":"team-b","at":"raw","create":true}]`
 	if s := string(got.Groups[0]["shares"]); s != want {
 		t.Errorf("team-a shares = %s\nwant           %s", s, want)
 	}
@@ -283,17 +283,24 @@ func TestRenderAnnotatedShares(t *testing.T) {
 	got := renderAnnotated(testEffective(t, `groups:
   - name: team-a
     gid: 10001
-    shares: [{ path: proj, to: team-b, at: collab/proj, until: 2027-03-31 }]
+    shares:
+      - { path: proj, to: team-b, at: collab/proj, until: 2027-03-31 }
+      - { path: data, to: team-b, at: data, create: true }
   - { name: team-b, gid: 10002 }
 `, ""))
-	if want := "      - { path: proj, to: team-b, at: \"collab/proj\", until: 2027-03-31 }  # git\n"; !strings.Contains(got, want) {
-		t.Errorf("missing %q in:\n%s", want, got)
+	for _, want := range []string{
+		"      - { path: proj, to: team-b, at: \"collab/proj\", until: 2027-03-31 }  # git\n",
+		"      - { path: data, to: team-b, at: data, create: true }  # git\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
 	}
 	ro, err := roster.Load(strings.NewReader(got))
 	if err != nil {
 		t.Fatalf("not the roster's YAML: %v\n%s", err, got)
 	}
-	if s := ro.Groups[0].Shares; len(s) != 1 || s[0].At != "collab/proj" || s[0].Until.String() != "2027-03-31" {
+	if s := ro.Groups[0].Shares; len(s) != 2 || s[0].At != "collab/proj" || s[0].Until.String() != "2027-03-31" || s[0].Create || !s[1].Create {
 		t.Errorf("shares as YAML = %+v", s)
 	}
 }

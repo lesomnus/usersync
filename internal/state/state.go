@@ -70,6 +70,9 @@ type Share struct {
 	// Blocked is why the declared share cannot be mounted now ("" if it can):
 	// its folder is missing, the mountpoint is not empty, a link is in the way.
 	Blocked string
+	// SourceMissing: the folder to lend is missing and the share says
+	// `create`, so making it is the first step (usersync#39).
+	SourceMissing bool
 }
 
 // Smb is an actual SMB (tdbsam) account and whether it is enabled.

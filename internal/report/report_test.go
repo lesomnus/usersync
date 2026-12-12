@@ -64,6 +64,36 @@ func TestText(t *testing.T) {
 	}
 }
 
+// A `create` share's folder shows in a plan as its own step, before the mount:
+// which folder, whose, and with what mode (usersync#39).
+func TestTextCreateShareSource(t *testing.T) {
+	var buf bytes.Buffer
+	res := Result{DryRun: true, Actions: []reconcile.Action{
+		{Kind: reconcile.CreateShareSource, Name: "team-a/proj", GID: 7001, DirPerm: 0o2770,
+			Reason: "lent to team-b at collab/proj; missing: make it root:team-a 2770, as team-a's folder is"},
+		{Kind: reconcile.MountShare, Name: "team-b/collab/proj", GID: 7002, Reason: "lent by team-a: proj"},
+	}}
+	if err := Text(&buf, res); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	for _, w := range []string{
+		"+ create-share-source team-a/proj gid=7001 (lent to team-b at collab/proj; missing: make it root:team-a 2770, as team-a's folder is)",
+		"+ mount-share team-b/collab/proj gid=7002 (lent by team-a: proj)",
+		"create-share-source=1",
+	} {
+		if !strings.Contains(out, w) {
+			t.Errorf("missing %q\n---\n%s", w, out)
+		}
+	}
+	if strings.Index(out, "create-share-source team-a") > strings.Index(out, "mount-share team-b") {
+		t.Errorf("the folder is made after the mount:\n%s", out)
+	}
+	if ExitCode(res) != 0 {
+		t.Error("making a share's folder is not a refusal")
+	}
+}
+
 func TestJSON(t *testing.T) {
 	var buf bytes.Buffer
 	if err := JSON(&buf, mixed(true)); err != nil {

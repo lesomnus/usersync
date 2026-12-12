@@ -32,7 +32,9 @@ import (
 // since smbd keeps a session's groups for as long as it lives; with
 // --status-dir it reports after every cycle what it has applied (usersync#36).
 // It also cycles when a share's `until` runs out (usersync#35), since that is a
-// moment and not a change to any file.
+// moment and not a change to any file, and every shareRetryInterval while a
+// share is left blocked (usersync#39): the folder somebody makes, or the files
+// somebody moves out of the way, are not a change to any file it watches either.
 //
 // Change detection is a poll of the files' stat, not a filesystem-notify
 // dependency, keeping the single-static-binary property: a ConfigMap update
@@ -43,7 +45,7 @@ func NewCmdWatch() *xli.Command {
 	return &xli.Command{
 		Name:  "watch",
 		Brief: "apply the roster, then reconcile on every change (long-running)",
-		Synop: "For a container: applies the roster now and re-applies each time it, the live overlay or usersync.yaml changes, keeping the last good state when a change does not load, and again at the moment a share's `until` runs out. A config that leaves manage mode stops it. --reload-smb also rewrites smb.conf and reloads smbd each cycle, and ends the SMB sessions of users whose access narrowed. --status-dir/--status-name write <dir>/<name>.json after every cycle.",
+		Synop: "For a container: applies the roster now and re-applies each time it, the live overlay or usersync.yaml changes, keeping the last good state when a change does not load, and again at the moment a share's `until` runs out, and every minute while a share cannot be mounted (missing folder, files at its point). A config that leaves manage mode stops it. --reload-smb also rewrites smb.conf and reloads smbd each cycle, and ends the SMB sessions of users whose access narrowed. --status-dir/--status-name write <dir>/<name>.json after every cycle.",
 
 		Flags: append(applyFlags(),
 			&flg.Switch{Name: "reload-smb", Brief: "also rewrite smb.conf and reload smbd each cycle"},
@@ -114,6 +116,11 @@ func NewCmdWatch() *xli.Command {
 				// at it, and a loan ends at its instant (to within --interval)
 				// rather than at whatever edit comes next.
 				wake time.Time
+				// blocked is how many shares the last applied cycle left
+				// unmounted, and retry when the loop cycles again for them
+				// (usersync#39); zero when none is blocked.
+				blocked int
+				retry   time.Time
 			)
 
 			// One reconcile cycle: load the effective roster ONCE, apply it, then
@@ -124,12 +131,13 @@ func NewCmdWatch() *xli.Command {
 			// fatal — the watcher keeps the last good state and tries the next
 			// change. Either way the status file says how it went.
 			//
-			// expired says the cycle is for a share's end. If the roster does not
-			// load then, the last good roster is applied again instead: it is
-			// the state in force, and that state includes the date its share
-			// ends — keeping the last good state must not mean keeping a loan
-			// past its end.
-			cycle := func(expired bool) {
+			// reapply is why the cycle is not for a file change, or "": a share's
+			// end, or blocked shares to retry. If the roster does not load then,
+			// the last good roster is applied again instead: it is the state in
+			// force, and that state includes the date its share ends — keeping
+			// the last good state must not mean keeping a loan past its end —
+			// and the shares it could not mount yet.
+			cycle := func(reapply string) {
 				var (
 					errs   []string
 					closed []string
@@ -139,6 +147,9 @@ func NewCmdWatch() *xli.Command {
 					fmt.Fprintln(errW(cmd), "watch: "+msg)
 					errs = append(errs, msg)
 				}
+				// Whatever this cycle did, the next retry is an interval after
+				// it: a retry never comes sooner than that after any cycle.
+				defer func() { retry = shareRetryAt(blocked, time.Now()) }()
 				defer func() {
 					if statusDir == "" {
 						return
@@ -168,9 +179,11 @@ func NewCmdWatch() *xli.Command {
 				// serving, rather than git alone.
 				e, err := loadEffective(cmd, c, c.Classifier())
 				if err != nil {
-					if expired && prev != nil {
-						fail("not applied, kept last good state, and applied it again for a share that ended: %v", err)
-						if err := applyRoster(ctx, cmd, c, prev, nil); err != nil && !errors.Is(err, errRefusals) {
+					if reapply != "" && prev != nil {
+						fail("not applied, kept last good state, and applied it again %s: %v", reapply, err)
+						n, err := applyRoster(ctx, cmd, c, prev, nil)
+						blocked = keepBlocked(blocked, n)
+						if err != nil && !errors.Is(err, errRefusals) {
 							fail("re-applying the last good state: %v", err)
 							return
 						}
@@ -181,7 +194,9 @@ func NewCmdWatch() *xli.Command {
 					return
 				}
 				warnOverlay(cmd, e)
-				if err := applyRoster(ctx, cmd, c, e.Roster, e.Skipped); err != nil {
+				n, err := applyRoster(ctx, cmd, c, e.Roster, e.Skipped)
+				blocked = keepBlocked(blocked, n)
+				if err != nil {
 					if !errors.Is(err, errRefusals) {
 						fail("not applied, kept last good state: %v", err)
 						return
@@ -214,7 +229,7 @@ func NewCmdWatch() *xli.Command {
 			}
 
 			cmd.Println("watch: initial apply")
-			cycle(false)
+			cycle("")
 
 			// usersync.yaml is watched too, and reloaded in place. A ConfigMap
 			// updates both files at once, and a config change read only at start
@@ -274,18 +289,56 @@ func NewCmdWatch() *xli.Command {
 						cmd.Println("watch: overlay changed")
 						changed = true
 					}
-					expired := false
-					if !wake.IsZero() && !time.Now().Before(wake) {
+					reapply := ""
+					now := time.Now()
+					if due(wake, now) {
 						cmd.Println("watch: a share's loan ended")
-						expired, changed = true, true
+						reapply, changed = "for a share that ended", true
+					} else if due(retry, now) {
+						cmd.Printf("watch: retrying %d blocked share(s)\n", blocked)
+						reapply, changed = "to retry blocked shares", true
 					}
 					if changed {
-						cycle(expired)
+						cycle(reapply)
 					}
 				}
 			}
 		}),
 	}
+}
+
+// shareRetryInterval is how often `watch` cycles again while a share is left
+// blocked (usersync#39). What unblocks one — a folder made, files moved out of
+// the mountpoint — is not a change to any file watch polls, so without this it
+// would wait for the next roster change or a restart. A retry is the normal
+// cycle run again, which looks at the two ends of each declared share and at
+// nothing that grows with the files in them; with nothing changed, the rest of
+// it finds nothing to do.
+const shareRetryInterval = time.Minute
+
+// shareRetryAt is when to cycle again for blocked shares after a cycle that
+// ended at end and left blocked of them blocked: one shareRetryInterval later,
+// or never (the zero time) when none is.
+func shareRetryAt(blocked int, end time.Time) time.Time {
+	if blocked == 0 {
+		return time.Time{}
+	}
+	return end.Add(shareRetryInterval)
+}
+
+// keepBlocked is the blocked count after a cycle whose apply reported n: n, or
+// the count from before when the apply stopped before running anything (-1) —
+// a cycle that learnt nothing about the shares does not end their retries.
+func keepBlocked(before, n int) int {
+	if n < 0 {
+		return before
+	}
+	return n
+}
+
+// due reports whether the moment at has come by now; the zero time never does.
+func due(at, now time.Time) bool {
+	return !at.IsZero() && !now.Before(at)
 }
 
 // errModeChanged stops watch: a config that leaves manage mode is not one watch

@@ -154,6 +154,10 @@ const (
 	RefuseUser         // uid mismatch or guard violation (manual)
 	OrphanUser         // managed user not in roster: auto-disable (home kept)
 	ReservedPresent    // reserved status but the account still exists: standing notice
+	// --- shares (usersync#35) ---
+	MountShare   // a declared share in force is not mounted as declared: mount it
+	UnmountShare // a share mount that is expired, undeclared or stale: lazy unmount
+	ShareBlocked // a declared share cannot be mounted (folder missing, point not empty): notice
 )
 
 // Class groups kinds by how a report and the idempotency check treat them.
@@ -173,7 +177,7 @@ func (k Kind) Class() Class {
 	switch k {
 	case RefuseGroup, RefuseUser:
 		return Refuse
-	case OrphanGroup, OrphanUser, ReservedPresent:
+	case OrphanGroup, OrphanUser, ReservedPresent, ShareBlocked:
 		return Notice
 	default:
 		return Change
@@ -216,6 +220,12 @@ func (k Kind) String() string {
 		return "orphan-user"
 	case ReservedPresent:
 		return "reserved-present"
+	case MountShare:
+		return "mount-share"
+	case UnmountShare:
+		return "unmount-share"
+	case ShareBlocked:
+		return "share-blocked"
 	default:
 		return "unknown"
 	}
@@ -242,6 +252,11 @@ type Action struct {
 	// folder (set-group-readers). Names and gids travel together because the
 	// view is located by the reader's name and mapped to the reader's gid.
 	Readers []fsops.ReaderGroup
+
+	// Share is the share to mount (mount-share). For every share kind Name is
+	// the mountpoint relative to the group root, "<to>/<at>", and GID the
+	// receiving group's.
+	Share *fsops.Share
 }
 
 // Reconcile computes the actions to converge actual to desired. The classifier
@@ -366,8 +381,17 @@ func Reconcile(desired *roster.Roster, actual *state.State, cls *idrange.Classif
 		// present, gid matches, folder correct, owners agree, readers agree => no-op.
 	}
 
-	// --- reader views (after every group folder exists) ---
+	// --- reader views and shares (after every group folder exists) ---
+	//
+	// Share mounts that are going away come down BEFORE the views are made, and
+	// the ones to make go up after. The order is not cosmetic: a view is an
+	// id-mapped --rbind of a whole team folder, and the kernel refuses to id-map
+	// a tree that already holds an id-mapped mount — which a share received by
+	// that team is. See reconcileShares.
+	shareDown, shareUp := reconcileShares(desired, actual, readerActions)
+	out = append(out, shareDown...)
 	out = append(out, readerActions...)
+	out = append(out, shareUp...)
 
 	// Membership is declared on the group — either an explicit `groups[].members`
 	// list or, for an `all` group, a whole cohort. GroupMembership resolves both to

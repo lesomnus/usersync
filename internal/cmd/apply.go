@@ -23,7 +23,7 @@ import (
 // pod's boot apply and its hot-reload watch can select POSIX-only convergence.
 func applyFlags() flg.Flags {
 	return append(commonFlags(),
-		&flg.Switch{Name: "nss-only", Brief: "manage only POSIX accounts (/etc/passwd, groups, memberships) and this namespace's reader views; leave tdbsam, folders, and quota to the SMB server"},
+		&flg.Switch{Name: "nss-only", Brief: "manage only POSIX accounts (/etc/passwd, groups, memberships) and this namespace's reader views and shares; leave tdbsam, folders, and quota to the SMB server"},
 	)
 }
 
@@ -37,7 +37,9 @@ func applyFlags() flg.Flags {
 //
 // SetGroupReaders is kept, which looks like an exception and is not: a reader
 // view is a mount, mounts are per mount namespace, and this pod's users read
-// through this pod's processes. Nobody can make it on their behalf.
+// through this pod's processes. Nobody can make it on their behalf. The share
+// mounts (usersync#35) are kept for the same reason, and so is the notice for a
+// share that cannot be mounted — this pod cannot serve it either.
 func nssOnlyActions(in []reconcile.Action) []reconcile.Action {
 	out := make([]reconcile.Action, 0, len(in))
 	for _, a := range in {
@@ -45,7 +47,8 @@ func nssOnlyActions(in []reconcile.Action) []reconcile.Action {
 		case reconcile.CreateGroup, reconcile.SetGroupAdmins, reconcile.SetGroupReaders,
 			reconcile.CreateUser, reconcile.CreateUserDisabled, reconcile.UpdateUserGroups,
 			reconcile.RefuseGroup, reconcile.OrphanGroup,
-			reconcile.RefuseUser, reconcile.OrphanUser, reconcile.ReservedPresent:
+			reconcile.RefuseUser, reconcile.OrphanUser, reconcile.ReservedPresent,
+			reconcile.MountShare, reconcile.UnmountShare, reconcile.ShareBlocked:
 			out = append(out, a)
 		}
 	}
@@ -143,6 +146,7 @@ func applyRoster(ctx context.Context, cmd *xli.Command, c *config.Config, ro *ro
 		FS:         fsops.OS{},
 		Quota:      qc,
 		Warn:       errW(cmd),
+		Shares:     reconcile.Shares(ro),
 		// The web pod has samba-common-bin (smbpasswd/ntlm_auth) but not pdbedit, so
 		// reading tdbsam would fail; NSS-only does not reconcile it anyway.
 		SmbOptional: nssOnly,

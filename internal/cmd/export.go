@@ -53,7 +53,7 @@ func NewCmdExport() *xli.Command {
 			}
 			cls := c.Classifier()
 
-			actual, err := collectActual(ctx, c, run.Exec{}, cls, true, errW(cmd))
+			actual, err := collectActual(ctx, c, run.Exec{}, cls, true, errW(cmd), nil)
 			if err != nil {
 				return err
 			}

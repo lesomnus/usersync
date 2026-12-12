@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"time"
 
 	"github.com/lesomnus/usersync/internal/fsops"
 	"github.com/lesomnus/usersync/internal/idrange"
@@ -45,6 +46,9 @@ type CollectOpts struct {
 	// read-only command never breaks on it — apply pre-flights the probe itself
 	// and refuses, which is where an unenforceable quota must be loud.
 	Quota quota.Controller
+	// Shares are the declared shares (reconcile.Shares) whose mount state is
+	// probed; every share mount under the group root is found regardless.
+	Shares []fsops.Share
 }
 
 // Collect gathers the actual State from the account and SMB backends, filtered
@@ -121,6 +125,20 @@ func Collect(ctx context.Context, p provider.Provider, s samba.Samba, cls *idran
 			g.ReaderViews, g.ReaderViewsKnown = views[name], viewsKnown
 		}
 		out.Groups[name] = g
+	}
+	// Shares: the same one read of the mount table, plus a look at the two ends
+	// of each declared share. Unknown on failure, as views are.
+	out.Now = time.Now()
+	if opts.FS != nil {
+		sh, err := opts.FS.ReadShares(layoutOf(opts.Views, opts.GroupsBase), opts.Shares)
+		if err == nil {
+			for k, p := range sh {
+				out.Shares[k] = state.Share{Mounted: p.Mounted, Correct: p.Correct, Blocked: p.Blocked}
+			}
+			out.SharesKnown = true
+		} else if opts.Warn != nil {
+			fmt.Fprintf(opts.Warn, "warning: shares unavailable (mount table): %v\n", err)
+		}
 	}
 	for name, a := range accts {
 		out.Smb[name] = state.Smb{Name: a.Name, Enabled: a.Enabled}
@@ -236,6 +254,20 @@ func (d Deps) one(ctx context.Context, a reconcile.Action) error {
 		// the shared tree is one empty directory to mount over.
 		return d.FS.EnsureReaderViews(layoutOf(d.Views, d.GroupsBase), a.Name, a.GID, a.Readers)
 
+	case reconcile.MountShare, reconcile.UnmountShare:
+		// Not skipped under PosixOnly either, for the reason views are not: a
+		// share is a mount, and the web pod's processes see only the mounts of
+		// their own namespace. What reaches the shared tree is at most the empty
+		// directories on the way to a mountpoint, the same in both pods.
+		l := layoutOf(d.Views, d.GroupsBase)
+		if a.Kind == reconcile.UnmountShare {
+			return d.FS.UnmountShare(l, a.Name)
+		}
+		if a.Share == nil {
+			return fmt.Errorf("mount-share %s carries no share", a.Name)
+		}
+		return d.FS.MountShare(l, *a.Share)
+
 	case reconcile.SetGroupAdmins:
 		// A backend with no gshadow reports ErrUnsupported. That is not a failed
 		// action: nothing went wrong and retrying will not help, so it is
@@ -279,7 +311,8 @@ func (d Deps) one(ctx context.Context, a reconcile.Action) error {
 		return d.Samba.Disable(ctx, a.Name)
 
 	case reconcile.ReservedPresent, reconcile.OrphanUser,
-		reconcile.RefuseUser, reconcile.RefuseGroup, reconcile.OrphanGroup:
+		reconcile.RefuseUser, reconcile.RefuseGroup, reconcile.OrphanGroup,
+		reconcile.ShareBlocked:
 		return nil // report-only / notice; no mutation
 
 	default:

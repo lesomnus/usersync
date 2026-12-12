@@ -330,6 +330,20 @@ func (p printFS) EnsureReaderViews(l fsops.ViewLayout, team string, teamGID uint
 	return nil
 }
 
+func (printFS) ReadShares(fsops.ViewLayout, []fsops.Share) (map[string]fsops.ShareProbe, error) {
+	return nil, nil
+}
+
+func (p printFS) MountShare(l fsops.ViewLayout, s fsops.Share) error {
+	fmt.Fprintf(p.w, "    mkdir -p %s && mount --rbind -o X-mount.idmap='<%d→%d>' %s %s\n", s.Point(l.Groups), s.OwnerGID, s.ToGID, s.Source(l.Groups), s.Point(l.Groups))
+	return nil
+}
+
+func (p printFS) UnmountShare(l fsops.ViewLayout, key string) error {
+	fmt.Fprintf(p.w, "    umount -l %s\n", filepath.Join(l.Groups, key))
+	return nil
+}
+
 // dryDeps builds an executor whose backends print commands instead of executing
 // them (used by `plan --commands`). The deriver seed is irrelevant because the
 // print runner never reveals passwords.
@@ -358,7 +372,9 @@ func dryDeps(c *config.Config, w io.Writer) (executor.Deps, error) {
 // collectActual gathers filtered actual state (with home/group-folder existence)
 // using the given runner-backed backends. smbOptional degrades an SMB scan
 // failure (e.g. pdbedit needs root) to a warning for the read-only commands.
-func collectActual(ctx context.Context, c *config.Config, r run.Runner, cls *idrange.Classifier, smbOptional bool, warn io.Writer) (*state.State, error) {
+// shares are the declared shares to probe (reconcile.Shares); nil for a command
+// that does not compare against a roster.
+func collectActual(ctx context.Context, c *config.Config, r run.Runner, cls *idrange.Classifier, smbOptional bool, warn io.Writer, shares []fsops.Share) (*state.State, error) {
 	p, s, err := backends(c, r)
 	if err != nil {
 		return nil, err
@@ -375,6 +391,7 @@ func collectActual(ctx context.Context, c *config.Config, r run.Runner, cls *idr
 		SmbOptional: smbOptional,
 		Warn:        warn,
 		Quota:       qc,
+		Shares:      shares,
 	})
 }
 

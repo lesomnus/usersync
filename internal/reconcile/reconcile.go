@@ -155,9 +155,10 @@ const (
 	OrphanUser         // managed user not in roster: auto-disable (home kept)
 	ReservedPresent    // reserved status but the account still exists: standing notice
 	// --- shares (usersync#35) ---
-	MountShare   // a declared share in force is not mounted as declared: mount it
-	UnmountShare // a share mount that is expired, undeclared or stale: lazy unmount
-	ShareBlocked // a declared share cannot be mounted (folder missing, point not empty): notice
+	MountShare        // a declared share in force is not mounted as declared: mount it
+	UnmountShare      // a share mount that is expired, undeclared or stale: lazy unmount
+	ShareBlocked      // a declared share cannot be mounted (folder missing, point not empty): notice
+	CreateShareSource // a `create` share's folder is missing: make it, as the giver's folder is (usersync#39)
 )
 
 // Class groups kinds by how a report and the idempotency check treat them.
@@ -226,6 +227,8 @@ func (k Kind) String() string {
 		return "unmount-share"
 	case ShareBlocked:
 		return "share-blocked"
+	case CreateShareSource:
+		return "create-share-source"
 	default:
 		return "unknown"
 	}
@@ -253,9 +256,11 @@ type Action struct {
 	// view is located by the reader's name and mapped to the reader's gid.
 	Readers []fsops.ReaderGroup
 
-	// Share is the share to mount (mount-share). For every share kind Name is
-	// the mountpoint relative to the group root, "<to>/<at>", and GID the
-	// receiving group's.
+	// Share is the share to mount (mount-share) or whose folder to make
+	// (create-share-source). For mount-share, unmount-share and share-blocked
+	// Name is the mountpoint relative to the group root, "<to>/<at>", and GID
+	// the receiving group's. For create-share-source Name is the folder made,
+	// "<owner>/<path>", GID the giving group's, and DirPerm its mode.
 	Share *fsops.Share
 }
 

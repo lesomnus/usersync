@@ -39,7 +39,9 @@ func applyFlags() flg.Flags {
 // view is a mount, mounts are per mount namespace, and this pod's users read
 // through this pod's processes. Nobody can make it on their behalf. The share
 // mounts (usersync#35) are kept for the same reason, and so is the notice for a
-// share that cannot be mounted — this pod cannot serve it either.
+// share that cannot be mounted — this pod cannot serve it either. So is making
+// a `create` share's missing folder: the mount needs it, and either pod may be
+// the first to get there (usersync#39).
 func nssOnlyActions(in []reconcile.Action) []reconcile.Action {
 	out := make([]reconcile.Action, 0, len(in))
 	for _, a := range in {
@@ -48,7 +50,8 @@ func nssOnlyActions(in []reconcile.Action) []reconcile.Action {
 			reconcile.CreateUser, reconcile.CreateUserDisabled, reconcile.UpdateUserGroups,
 			reconcile.RefuseGroup, reconcile.OrphanGroup,
 			reconcile.RefuseUser, reconcile.OrphanUser, reconcile.ReservedPresent,
-			reconcile.MountShare, reconcile.UnmountShare, reconcile.ShareBlocked:
+			reconcile.MountShare, reconcile.UnmountShare, reconcile.ShareBlocked,
+			reconcile.CreateShareSource:
 			out = append(out, a)
 		}
 	}

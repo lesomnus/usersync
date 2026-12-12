@@ -152,7 +152,8 @@ type jsonResult struct {
 func glyph(k reconcile.Kind) string {
 	switch k {
 	case reconcile.CreateGroup, reconcile.CreateUser, reconcile.CreateUserDisabled,
-		reconcile.AddSmb, reconcile.EnableUser, reconcile.EnsureHome, reconcile.MountShare:
+		reconcile.AddSmb, reconcile.EnableUser, reconcile.EnsureHome, reconcile.MountShare,
+		reconcile.CreateShareSource:
 		return "+"
 	case reconcile.UpdateUserGroups, reconcile.SetGroupAdmins, reconcile.SetGroupReaders,
 		reconcile.SetUserQuota:
@@ -173,7 +174,7 @@ func isGroupKind(k reconcile.Kind) bool {
 	switch k {
 	case reconcile.CreateGroup, reconcile.RefuseGroup, reconcile.OrphanGroup,
 		reconcile.SetGroupAdmins, reconcile.SetGroupReaders,
-		reconcile.MountShare, reconcile.UnmountShare, reconcile.ShareBlocked:
+		reconcile.MountShare, reconcile.UnmountShare, reconcile.ShareBlocked, reconcile.CreateShareSource:
 		return true
 	default:
 		return false
@@ -181,7 +182,8 @@ func isGroupKind(k reconcile.Kind) bool {
 }
 
 func isShareKind(k reconcile.Kind) bool {
-	return k == reconcile.MountShare || k == reconcile.UnmountShare || k == reconcile.ShareBlocked
+	return k == reconcile.MountShare || k == reconcile.UnmountShare || k == reconcile.ShareBlocked ||
+		k == reconcile.CreateShareSource
 }
 
 // details renders the trailing "uid=…/gid=… groups=[…] (reason)" fragment for

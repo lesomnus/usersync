@@ -24,22 +24,26 @@ func (d desiredShare) expired(now time.Time) bool {
 // of its two groups, sorted by mountpoint. A share whose either group is not in
 // the (managed) roster is left out: Validate refuses an undeclared group, so
 // that is one dropped as out of scope, which is not ours to mount into or from.
+//
+// A `create` share carries the mode its folder is made with: the giver's team
+// folder's, from the same Anonymous.FolderPerm the group folder is held to.
 func resolveShares(ro *roster.Roster) []desiredShare {
-	gid := map[string]uint32{}
+	group := map[string]roster.Group{}
 	for _, g := range ro.Groups {
-		gid[g.Name] = g.GID
+		group[g.Name] = g
 	}
 	var out []desiredShare
 	for _, s := range ro.Shares() {
-		og, ok1 := gid[s.Owner]
-		tg, ok2 := gid[s.To]
+		og, ok1 := group[s.Owner]
+		tg, ok2 := group[s.To]
 		if !ok1 || !ok2 {
 			continue
 		}
-		out = append(out, desiredShare{
-			Share: fsops.Share{Owner: s.Owner, OwnerGID: og, Path: s.Path, To: s.To, ToGID: tg, At: s.At},
-			Until: s.Until,
-		})
+		fs := fsops.Share{Owner: s.Owner, OwnerGID: og.GID, Path: s.Path, To: s.To, ToGID: tg.GID, At: s.At}
+		if s.Create {
+			fs.Create, fs.SourcePerm = true, og.Anonymous.FolderPerm()
+		}
+		out = append(out, desiredShare{Share: fs, Until: s.Until})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Key() < out[j].Key() })
 	return out
@@ -93,6 +97,13 @@ func reconcileShares(desired *roster.Roster, actual *state.State, readerActions 
 		s := d.Share
 		return Action{Kind: MountShare, Name: d.Key(), GID: d.ToGID, Share: &s, Reason: why}
 	}
+	// create makes a `create` share's missing folder (usersync#39), right
+	// before its mount.
+	create := func(d desiredShare, why string) Action {
+		s := d.Share
+		return Action{Kind: CreateShareSource, Name: d.SourceKey(), GID: d.OwnerGID, DirPerm: d.SourcePerm, Share: &s,
+			Reason: reasonf("lent to %s at %s; %s: make it root:%s %04o, as %s's folder is", d.To, d.At, why, d.Owner, d.SourcePerm, d.Owner)}
+	}
 
 	declared := map[string]bool{}
 	for _, d := range resolveShares(desired) {
@@ -110,7 +121,11 @@ func reconcileShares(desired *roster.Roster, actual *state.State, readerActions 
 		case !actual.SharesKnown:
 			// The mount table could not be read. MountShare looks again itself
 			// and leaves a correct share alone, so asking is safe; nothing is
-			// taken down on no information.
+			// taken down on no information. Nor is anything made over: making
+			// the folder takes only what is missing.
+			if d.Create {
+				up = append(up, create(d, "mount state unknown; whatever is missing"))
+			}
 			up = append(up, mount(d, lent+"; mount state unknown"))
 		case cur.Correct && viewsToMount[d.To]:
 			down = append(down, unmount(key, d.ToGID, reasonf("%s; down while %s's reader views are made, back up below", lent, d.To)))
@@ -122,6 +137,11 @@ func reconcileShares(desired *roster.Roster, actual *state.State, readerActions 
 				down = append(down, unmount(key, d.ToGID, lent+"; the mount is not the declared share and cannot be remade: "+cur.Blocked))
 			}
 			up = append(up, Action{Kind: ShareBlocked, Name: key, GID: d.ToGID, Reason: lent + "; not mounted: " + cur.Blocked})
+		case cur.SourceMissing:
+			if cur.Mounted {
+				down = append(down, unmount(key, d.ToGID, lent+"; the folder it showed is gone, made again below"))
+			}
+			up = append(up, create(d, "missing"), mount(d, lent))
 		case cur.Mounted:
 			up = append(up, mount(d, lent+"; the mount there is not the declared share, remount"))
 		default:

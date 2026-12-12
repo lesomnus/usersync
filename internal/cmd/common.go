@@ -334,6 +334,11 @@ func (printFS) ReadShares(fsops.ViewLayout, []fsops.Share) (map[string]fsops.Sha
 	return nil, nil
 }
 
+func (p printFS) EnsureShareSource(l fsops.ViewLayout, s fsops.Share) error {
+	fmt.Fprintf(p.w, "    mkdir %s  # and each missing directory on the way; each one made: chown 0:%d, chmod %o; existing ones left as they are\n", s.Source(l.Groups), s.OwnerGID, s.SourcePerm)
+	return nil
+}
+
 func (p printFS) MountShare(l fsops.ViewLayout, s fsops.Share) error {
 	fmt.Fprintf(p.w, "    mkdir -p %s && mount --rbind -o X-mount.idmap='<%d→%d>' %s %s\n", s.Point(l.Groups), s.OwnerGID, s.ToGID, s.Source(l.Groups), s.Point(l.Groups))
 	return nil

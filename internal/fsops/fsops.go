@@ -38,6 +38,10 @@ type FS interface {
 	// found under the group root, whether it is mounted and whether it can be
 	// (share.go). Keys are ShareKey: "<to>/<at>".
 	ReadShares(l ViewLayout, want []Share) (map[string]ShareProbe, error)
+	// EnsureShareSource makes the folder a `create` share lends, and the
+	// missing directories on the way to it, as the giver's team folder is;
+	// directories that exist are left as they are (share.go).
+	EnsureShareSource(l ViewLayout, s Share) error
 	// MountShare makes one share mounted as declared, or leaves it if it is.
 	MountShare(l ViewLayout, s Share) error
 	// UnmountShare takes down the share mount at <groups>/<key>, lazily.

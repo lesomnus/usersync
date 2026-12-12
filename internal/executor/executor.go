@@ -133,7 +133,7 @@ func Collect(ctx context.Context, p provider.Provider, s samba.Samba, cls *idran
 		sh, err := opts.FS.ReadShares(layoutOf(opts.Views, opts.GroupsBase), opts.Shares)
 		if err == nil {
 			for k, p := range sh {
-				out.Shares[k] = state.Share{Mounted: p.Mounted, Correct: p.Correct, Blocked: p.Blocked}
+				out.Shares[k] = state.Share{Mounted: p.Mounted, Correct: p.Correct, Blocked: p.Blocked, SourceMissing: p.SourceMissing}
 			}
 			out.SharesKnown = true
 		} else if opts.Warn != nil {
@@ -254,17 +254,22 @@ func (d Deps) one(ctx context.Context, a reconcile.Action) error {
 		// the shared tree is one empty directory to mount over.
 		return d.FS.EnsureReaderViews(layoutOf(d.Views, d.GroupsBase), a.Name, a.GID, a.Readers)
 
-	case reconcile.MountShare, reconcile.UnmountShare:
+	case reconcile.MountShare, reconcile.UnmountShare, reconcile.CreateShareSource:
 		// Not skipped under PosixOnly either, for the reason views are not: a
 		// share is a mount, and the web pod's processes see only the mounts of
 		// their own namespace. What reaches the shared tree is at most the empty
-		// directories on the way to a mountpoint, the same in both pods.
+		// directories on the way to a mountpoint, and the missing lent folder of
+		// a `create` share — the same in both pods, which ever gets there first
+		// (usersync#39).
 		l := layoutOf(d.Views, d.GroupsBase)
 		if a.Kind == reconcile.UnmountShare {
 			return d.FS.UnmountShare(l, a.Name)
 		}
 		if a.Share == nil {
-			return fmt.Errorf("mount-share %s carries no share", a.Name)
+			return fmt.Errorf("%s %s carries no share", a.Kind, a.Name)
+		}
+		if a.Kind == reconcile.CreateShareSource {
+			return d.FS.EnsureShareSource(l, *a.Share)
 		}
 		return d.FS.MountShare(l, *a.Share)
 

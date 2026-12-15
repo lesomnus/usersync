@@ -316,4 +316,10 @@ users:
 	if !strings.Contains(c.stderr, "roster.yaml is not the render of roster.base.yaml and rosters/") {
 		t.Errorf("--check stderr = %q", c.stderr)
 	}
+
+	// `member` with the member directory refuses the group that has a file.
+	m := runCLI(t, bin, dir, "member", "remove", "--roster", "roster.base.yaml", "--members", "rosters", "skim", "team-a")
+	if m.code == 0 || !strings.Contains(m.stderr, "rosters/team-a") {
+		t.Errorf("member exited %d\nstderr: %s", m.code, m.stderr)
+	}
 }

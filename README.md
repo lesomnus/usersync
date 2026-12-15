@@ -67,6 +67,8 @@ usersync watch           # apply now, then again on every roster / overlay / con
 usersync watch --reload-smb  # the SMB server's loop: also smb.conf + reload, and close narrowed sessions
 usersync member add <user> <team>      # edit team membership IN the roster (no system change)
 usersync member remove <user> <team>   #   preserves comments and layout; run `apply` after
+usersync render          # a split roster: roster.base.yaml + rosters/<group> → roster.yaml on stdout
+usersync render --check roster.yaml    # CI gate: non-zero, with a diff, unless roster.yaml is exactly the render
 usersync detach --keep-upg <user>   # recommended form: leaves the UPG so `ls -l` still names the group
 usersync config          # print the effective configuration after defaults
 usersync version         # print the build stamp
@@ -92,7 +94,9 @@ Per-command flags: `--roster`, `--skip-out-of-scope`, `--home-base`,
 actually reads — `export --json` is an error, not a no-op.
 
 `detach` also takes `--keep-upg` (keep the user's private group locally),
-`--keep-smb` (leave the SMB account alone), and `--yes`.
+`--keep-smb` (leave the SMB account alone), and `--yes`. `render` takes
+`--base`, `--members`, `--check` and `--skip-out-of-scope` (and no `--roster`);
+`member` also takes `--members` (below).
 
 Bootstrapping an already-configured server, then staying declarative:
 
@@ -339,6 +343,86 @@ which leaves room for `plan` in between exactly as there is for a hand edit.
 One caveat, once: the printer emits a single space before a trailing comment, so
 the first machine write re-aligns hand-aligned inline comments. Subsequent
 writes do not.
+
+### Splitting the roster: `render`
+
+`roster.yaml` is one file, so whoever may change a team's members may also change
+every account and uid in it, under the same review. To give each team its own
+file — and its own CODEOWNERS line — the roster can be kept in parts and
+**rendered** into the one file the servers read (usersync#42):
+
+```
+roster.base.yaml    accounts and uids, profiles, groups and gids, owners, readers,
+                    shares, every permission-like field — the central part
+rosters/<group>     that group's members, one account name per line
+roster.yaml         generated: usersync render --base roster.base.yaml --members rosters
+```
+
+```yaml
+# roster.base.yaml
+groups:
+  - { name: rl,        gid: 10014, readers: [rl-reader] }   # members: rosters/rl
+  - { name: rl-reader, gid: 10033 }                         # members: rosters/rl-reader
+  - { name: dev-resources, gid: 10025, all: default }       # an `all` group: no file
+```
+
+```
+# rosters/rl
+aswin.nahrendra
+donghu.kim
+# 2026-12: joined for the collaboration
+kiyoung.song
+```
+
+**Pods keep reading a single `roster.yaml`.** Rendering happens where the files
+are edited — in CI — and its output is an ordinary roster with no new key, so
+`apply`, `watch`, `roster`, the live overlay and darak are unchanged, and an
+older usersync reads it as well. `roster.base.yaml` is an ordinary roster too:
+the groups whose members moved are declared without `members`.
+
+The rules, each a refusal that names the file and line:
+
+- **A file's name is a group's name**, exactly, without an extension, and the
+  group must be declared in the base. The directory holds member files only: any
+  other file, a subdirectory or a link is an error. It must exist.
+- **One name per line.** Whitespace around it is ignored, and so are blank lines
+  and lines starting with `#` (a comment cannot follow a name on its line). Each
+  name must be a valid name, a user the base declares, and listed once.
+- **A group's members are in one place.** A member file for a group that also has
+  `members` in the base (even `[]`) is an error, and so is one for an `all`
+  group. A group without a file keeps its `members` in the base, so groups can
+  move one at a time; with no files at all the render is the base plus the header.
+- A member file can only say who is in its group — there is no room in the format
+  for anything else. A group that reaches other teams' data (`read_all`, or one
+  named in someone's `readers` or `shares`) should still have its file owned by
+  whoever owns the base; that is the deployment's CODEOWNERS.
+
+What `render` prints is the base **byte for byte** — comments, blank lines, the
+padding inside `{ … }` — with `members` added to each group that has a file, in
+the file's order, under a header that says the file is generated and from what.
+The list takes the style of the group it goes into: a one-line `{ … }` group gets
+`members: [a, b]` before its closing brace and stays one line; a block group gets
+a block list, one name per line, so a change to a long team is one line of
+roster.yaml's diff. The same inputs always give the same bytes (the header names
+the sources by their base names, so how the paths were spelt does not matter).
+
+The result is checked as `validate` checks a roster, with the config —
+strict load, names and ids, the id windows, references, `paths.views` — and
+nothing is printed unless it passes. The live overlay is not read: it is merged
+on the server, over whatever `roster.yaml` it is given.
+
+`--check roster.yaml` is the PR gate: it renders, compares, and exits non-zero
+with a short diff (on stdout; the reason on stderr) unless the file is exactly the
+render — or if any rule above fails. A push workflow then renders and commits
+`roster.yaml` whenever the base or a member file changes. To go back, stop the
+workflow and edit `roster.yaml` directly again.
+
+`usersync member` edits a roster in place, which for a split roster would be
+overwritten by the next render. Given the directory, `member --members rosters
+--roster roster.base.yaml …` edits the base for a group still declared there,
+and **refuses** a group that has a member file, naming the file to edit instead
+(a `--roster` that is itself a rendered file is refused too). Without
+`--members` it behaves as before.
 
 ## Live overlay (`overlay:`)
 

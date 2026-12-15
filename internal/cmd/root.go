@@ -33,6 +33,7 @@ func NewCmdRoot() *xli.Command {
 			NewCmdValidate(),
 			NewCmdMember(),
 			NewCmdRoster(),
+			NewCmdRender(),
 		},
 
 		Handler: xli.Chain(

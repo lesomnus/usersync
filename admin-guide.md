@@ -12,6 +12,7 @@
 - `apply`는 **절대 삭제하지 않는다**(비활성까지만). 완전 삭제는 `usersync purge`만.
 - **UID/GID < 1000 및 예약 대역은 불가침** — 설정으로도 못 건드린다.
 - 모든 변경은 Git 커밋으로 남긴다 → 계정 관리 이력 = git 이력.
+- roster 를 **나눠 쓰면**(§3.8) 원본은 `roster.base.yaml` + `rosters/<그룹>` 이고 `roster.yaml` 은 `usersync render` 의 생성물이다. 서버(파드)는 여전히 `roster.yaml` 하나만 읽는다.
 
 접근 모델: 연구원은 **SMB로 자기 홈만** 쓰고 **SSH/콘솔 로그인은 불가**(nologin 셸 + 유닉스 비번 잠금). SMB 비번만 별도(tdbsam).
 
@@ -273,6 +274,60 @@ sudo ./usersync detach --keep-upg skim
   `ls -l`이 그룹을 숫자로 표시한다([identity-roadmap.md](./identity-roadmap.md) §7 Step 5).
 - `mode: audit`에서는 `apply`/`purge`가 거부된다. `detach`와 `shares`는 계속 쓸 수 있다.
 
+### 3.8 roster 나누기 — 팀별 멤버 파일 (`roster.base.yaml` + `rosters/`, `usersync render`)
+
+`roster.yaml` 이 파일 하나면 어느 팀의 멤버를 고치든 계정·uid 원장을 고치든 같은 파일, 같은 리뷰 조건이다. 팀 멤버십은 그 팀이, 원장과 권한성 설정은 관리자가 고치게 하려면(파일별 CODEOWNERS) 그룹마다 파일이 따로 있어야 한다(usersync#42).
+
+```
+roster.base.yaml   중앙 원본 — 계정·uid, 프로필, 그룹과 gid, owners·readers·shares·description, 권한성 필드
+rosters/<그룹>     그 그룹의 멤버. 한 줄에 한 명
+roster.yaml        생성물 = usersync render --base roster.base.yaml --members rosters
+```
+
+```yaml
+# roster.base.yaml
+groups:
+  - { name: rl,        gid: 10014, readers: [rl-reader] }   # members 는 rosters/rl
+  - { name: rl-reader, gid: 10033 }                         # members 는 rosters/rl-reader
+  - { name: dev-resources, gid: 10025, all: default }       # all 그룹 — 파일 없음
+```
+```
+# rosters/rl
+aswin.nahrendra
+donghu.kim
+# 2026-12 협업으로 추가
+kiyoung.song
+```
+
+**파드는 바뀌지 않는다.** 합치는 것은 CI 에서 돌리는 `render` 이고, 결과는 새 키가 없는 평범한 `roster.yaml` 이다. 그래서 `apply`·`watch`·`roster`·live overlay·darak 이 그대로이고 옛 usersync 도 그대로 읽는다. `roster.base.yaml` 도 평범한 roster 다(멤버를 옮긴 그룹이 `members` 없이 선언돼 있을 뿐).
+
+규칙(어기면 파일 이름·줄 번호와 함께 거부, 한 번에 전부 보고):
+- **파일 이름 = 그룹 이름.** 확장자 없이 `rosters/<그룹>`, 그 그룹이 base 에 선언돼 있어야 한다. `rosters/` 에는 멤버 파일만 둔다 — 다른 파일(README 등)·하위 디렉터리·심볼릭 링크는 오류. 디렉터리가 없어도 오류다(경로 오타로 옮긴 팀의 멤버가 몽땅 비는 것을 막는다).
+- **한 줄에 한 명.** 앞뒤 공백은 무시, 빈 줄과 `#` 로 시작하는 줄은 무시. 이름 뒤에 주석을 붙일 수는 없다(`alice # 팀장` 은 잘못된 이름). 이름은 유효해야 하고, base 에 선언된 사용자여야 하고, 한 파일 안에서 한 번만.
+- **멤버는 한 곳에서만.** 멤버 파일이 있는 그룹이 base 에도 `members` 를 적으면(`[]` 포함) 오류. `all` 그룹의 멤버 파일도 오류. 파일이 없는 그룹은 지금처럼 base 의 `members` 를 쓰므로 **그룹별로 차례로 옮길 수 있다.** 파일이 하나도 없으면 결과 = base + 머리말.
+- 멤버 파일로는 멤버만 정할 수 있다(형식에 다른 것을 적을 자리가 없다). 다만 남의 데이터에 접근하는 그룹(`read_all`, 다른 팀이 `readers`·`shares` 로 지목한 그룹)의 멤버 파일은 관리자 소유로 둔다 — 배포 레포의 CODEOWNERS 몫.
+
+출력:
+- 맨 위에 "생성된 파일 — base 와 `rosters/` 를 고칠 것" 머리말, 그 아래는 **base 를 바이트 그대로**(주석·빈 줄·`{ … }` 안의 정렬 공백까지) 두고, 멤버 파일이 있는 그룹에만 `members` 를 넣는다. 순서는 파일에 적힌 순서.
+- `members` 표기는 그 그룹 항목의 모양을 따른다: 한 줄짜리 `{ … }` 그룹은 닫는 괄호 앞에 `members: [a, b]` 를 넣어 한 줄을 유지하고, 블록 그룹은 한 줄에 한 명인 블록 목록을 넣는다(긴 팀도 멤버 하나 바뀌면 `roster.yaml` diff 가 한 줄).
+- 같은 입력이면 항상 같은 바이트다. 머리말은 경로의 마지막 이름만 쓰므로 `rosters`·`./rosters/`·절대 경로 어느 것으로 줘도 같다.
+- 결과는 `validate` 와 같은 검사(설정의 id 범위·`on_out_of_scope`·`paths.views` 포함)를 통과해야 출력된다. live overlay 는 읽지 않는다(그건 서버에서 `roster.yaml` 위에 얹는 것).
+
+```sh
+./usersync render --base roster.base.yaml --members rosters > roster.yaml   # 합치기 (플래그 기본값이 이 경로다)
+./usersync render --check roster.yaml     # PR CI: 다르면 diff(stdout)와 이유(stderr)를 내고 0 이 아닌 값으로 끝남
+```
+- **PR CI(필수 검사)**: `render --check roster.yaml`. 규칙 위반·검증 실패도 실패. `roster.yaml` 을 직접 고친 PR 은 거부한다.
+- **`main` push 워크플로**: `roster.base.yaml`·`rosters/**` 가 바뀌면 렌더해서 `roster.yaml` 을 커밋한다.
+- **되돌리기**: 워크플로를 끄고 `roster.yaml` 을 다시 원본으로 직접 고친다.
+
+`usersync member` 는 roster 를 그 자리에서 고치는데, 생성물을 고치면 다음 렌더에서 덮어써진다. 나눠 쓸 때는 `--members` 를 준다:
+```sh
+./usersync member add --roster roster.base.yaml --members rosters bob team-x   # base 에 멤버가 있는 그룹: base 를 고친다
+./usersync member add --roster roster.base.yaml --members rosters bob rl       # 멤버 파일이 있는 그룹: 거부 — rosters/rl 을 고칠 것
+```
+`--roster` 가 생성된 `roster.yaml` 이면 거부한다. `--members` 를 주지 않으면 예전과 똑같이 동작한다.
+
 ---
 
 ## 4. SMB 공유(smb.conf) 관리
@@ -394,6 +449,10 @@ roster.yaml (git)        선언. 계정·그룹·uid/gid 는 여기서만
 - **provider 자동탐지 실패** — `provider: auto`가 `useradd`→`adduser`→`pw` 순으로 찾는다. 없으면 `provider:`로 명시.
 - **`read overlay "…" (not falling back to the roster alone …)`** — overlay 파일이 있는데 못 읽는다(문법 오류·빈 파일·모르는 키). 일부러 git 만으로 돌지 않는 것이다(회수가 풀리므로). 파일을 고치거나, overlay 를 버릴 생각이면 파일을 **지운다**(없는 파일 = overlay 없음). `watch` 는 그동안 마지막 상태를 유지한다.
 - **`warning: overlay entry not applied: …`** — overlay 의 그 줄만 적용되지 않았다(§4.4 issues). 나머지는 적용됐다.
+- **`rosters/<x>: no group "<x>" is declared in roster.base.yaml`** — `rosters/` 에 그룹 이름이 아닌 파일이 있다(오타, 확장자, README, `.orig` 등). 그룹 이름과 정확히 같은 파일만 둔다.
+- **`rosters/<그룹>:<줄>: "…" is not a user declared in roster.base.yaml`** — 멤버 파일의 이름이 base 의 `users` 에 없다. 계정을 먼저 base 에 추가한다(관리자 몫).
+- **``group "<그룹>" also has `members` in roster.base.yaml``** — 멤버를 파일로 옮기면서 base 에서 `members` 를 지우지 않았다. 한쪽만 둔다.
+- **`render --check`: `roster.yaml is not the render of …`** — `roster.yaml` 이 원본과 맞지 않는다(직접 고쳤거나 렌더를 안 했다). 출력된 diff 를 보고 `usersync render … > roster.yaml` 로 다시 만든다.
 - **`refusing to apply: mode is "audit"`** — 설정이 계정 소유권을 디렉터리 서비스에 넘긴 상태(§3.7). 의도한 것이면 `usersync audit`을 쓰고, 소유권을 되찾으려면 `usersync.yaml`의 `mode`를 `manage`로 되돌린다.
 
 ---

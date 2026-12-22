@@ -664,6 +664,21 @@ go build ./...          # compile check
 go test ./...           # the pure core (idrange/reconcile/roster/secret) needs no root
 ```
 
+CI publishes two images on every push to main: `ghcr.io/lesomnus/usersync` (the
+binary) and `ghcr.io/lesomnus/usersync-smb` (the SMB file server,
+`deploy/smb-server`). Each carries a CycloneDX SBOM of its linux/amd64 image
+([lesomnus/sbom-attach](https://github.com/lesomnus/sbom-attach)) — the Debian
+packages and the Go modules, with their licenses — as a plain referrer and as a
+cosign attestation signed keylessly by `ci.yaml` on `main`:
+
+```sh
+oras discover ghcr.io/lesomnus/usersync-smb@sha256:…     # the referrer
+cosign verify-attestation --type cyclonedx \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/lesomnus/usersync/.github/workflows/ci.yaml@refs/heads/main \
+  ghcr.io/lesomnus/usersync-smb@sha256:…
+```
+
 ## License
 
 Apache-2.0 — see [LICENSE](./LICENSE).

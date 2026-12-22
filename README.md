@@ -547,6 +547,28 @@ the entry and set its `status`:
 Uniqueness of names and uids is enforced across all statuses, so a `reserved`
 tombstone permanently blocks its uid from reuse.
 
+## Whose account it is (`sso_subject`)
+
+A web front end that signs people in with a company identity provider (darak)
+has to decide which account a signed-in person is. usersync does not decide it
+and does nothing with the answer; it only carries it:
+
+```yaml
+users:
+  - { name: skim, uid: 3001, sso_subject: 01a08b1a-3bb3-8fbb-9102-f4c0ebcc253c }
+```
+
+`sso_subject` is the provider's `sub` for this account's person. It is optional,
+written as the provider gives it (one line, no whitespace, at most 255 bytes),
+and no two users may share one, whatever their status. It is declared in git and
+nowhere else: the live overlay cannot set it, just as it cannot set a uid.
+`usersync roster` prints it (docs/interface.md); what it means is the
+consumer's — darak's is in its own docs.
+
+The key is strict like every other, so every usersync that reads the roster —
+the web tier's and the SMB tier's — has to know it before a roster that uses it
+lands.
+
 ## After a directory takes over: `mode: audit`
 
 Setting `mode: audit` in `usersync.yaml` says the accounts belong to something

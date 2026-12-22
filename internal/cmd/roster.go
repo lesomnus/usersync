@@ -205,6 +205,9 @@ type userView struct {
 	StatusOrigin string  `json:"status_origin,omitempty"`
 	Home         bool    `json:"home"`            // whether a personal home is provisioned
 	Quota        *uint64 `json:"quota,omitempty"` // byte limit (resolved from profile); null = unlimited
+	// SSOSubject is the person's `sub` at the web's identity provider, as git
+	// declares it. Never from the overlay.
+	SSOSubject string `json:"sso_subject,omitempty"`
 }
 
 func newRosterView(e *effective, homeBase string, l fsops.ViewLayout) rosterView {
@@ -240,11 +243,12 @@ func newRosterView(e *effective, homeBase string, l fsops.ViewLayout) rosterView
 	}
 	for _, u := range ro.Users {
 		uv := userView{
-			Name:     u.Name,
-			UID:      u.UID,
-			FullName: u.FullName,
-			Status:   u.Status.String(),
-			Home:     u.WantsHome(),
+			Name:       u.Name,
+			UID:        u.UID,
+			FullName:   u.FullName,
+			Status:     u.Status.String(),
+			Home:       u.WantsHome(),
+			SSOSubject: u.SSOSubject,
 		}
 		if _, ok := e.Merged.Disabled[u.Name]; ok {
 			uv.StatusOrigin = "live"

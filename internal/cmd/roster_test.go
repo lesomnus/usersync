@@ -35,6 +35,7 @@ users:
     uid: 3003
   - name: dave
     uid: 3004
+    sso_subject: 01a08b1a-3bb3-8fbb-9102-f4c0ebcc253c
 `
 
 const testOverlay = `{"generation": 42,
@@ -302,5 +303,30 @@ func TestRenderAnnotatedShares(t *testing.T) {
 	}
 	if s := ro.Groups[0].Shares; len(s) != 2 || s[0].At != "collab/proj" || s[0].Until.String() != "2027-03-31" || s[0].Create || !s[1].Create {
 		t.Errorf("shares as YAML = %+v", s)
+	}
+}
+
+// sso_subject is printed as git declares it, and only where it is declared.
+func TestRosterViewSSOSubject(t *testing.T) {
+	for _, overlay := range []string{"", testOverlay} {
+		out := rosterJSON(t, testEffective(t, testGit, overlay))
+		for _, u := range out["users"].([]any) {
+			u := u.(map[string]any)
+			got, has := u["sso_subject"]
+			switch u["name"] {
+			case "dave":
+				if got != "01a08b1a-3bb3-8fbb-9102-f4c0ebcc253c" {
+					t.Errorf("overlay %v: dave's sso_subject = %v", overlay != "", got)
+				}
+			default:
+				if has {
+					t.Errorf("overlay %v: %v has an sso_subject it was never given: %v", overlay != "", u["name"], got)
+				}
+			}
+		}
+	}
+	got := renderAnnotated(testEffective(t, testGit, testOverlay))
+	if want := "    sso_subject: \"01a08b1a-3bb3-8fbb-9102-f4c0ebcc253c\"  # git\n"; !strings.Contains(got, want) {
+		t.Errorf("missing %q in:\n%s", want, got)
 	}
 }

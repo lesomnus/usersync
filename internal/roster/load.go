@@ -6,6 +6,7 @@ import (
 	"io"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/goccy/go-yaml"
 	"github.com/lesomnus/usersync/internal/idrange"
@@ -67,6 +68,26 @@ func hasControlOrNewline(s string) bool {
 	return false
 }
 
+// maxSubject bounds sso_subject. OpenID Connect caps `sub` at 255 ASCII
+// characters.
+const maxSubject = 255
+
+// checkSubject refuses an sso_subject that could not be a provider's `sub`, or
+// that would read as one thing and compare as another: whitespace anywhere,
+// control characters, more than 255 bytes. Whoever consumes it compares it byte
+// for byte, so what is written here is exactly what must arrive.
+func checkSubject(s string) error {
+	switch {
+	case len(s) > maxSubject:
+		return fmt.Errorf("is longer than %d bytes", maxSubject)
+	case hasControlOrNewline(s):
+		return errors.New("must be a single line (no control/newline chars)")
+	case strings.ContainsFunc(s, unicode.IsSpace):
+		return errors.New("must not contain whitespace")
+	}
+	return nil
+}
+
 // Policy decides how an out-of-scope (neither managed nor protected) entry is
 // handled during validation.
 type Policy int
@@ -116,6 +137,8 @@ func Load(r io.Reader) (*Roster, error) {
 //   - name and uid/gid must be unique across ALL entries (any status) — this is
 //     what reserves a retired uid/name from reuse.
 //   - full_name must not contain ',' or ':' (GECOS field separators).
+//   - sso_subject, where given, is one line of at most 255 bytes with no
+//     whitespace, and no two users (any status) share one.
 //   - each user's supplementary group must be a defined group.
 //   - Protected ids are always a hard error; out-of-scope ids error or skip.
 //
@@ -263,7 +286,19 @@ func (ro *Roster) Validate(cls *idrange.Classifier, policy Policy) ([]Skipped, e
 
 	seenUserName := map[string]bool{}
 	seenUID := map[uint32]string{}
+	seenSubject := map[string]string{}
 	for _, u := range ro.Users {
+		if u.SSOSubject != "" {
+			if err := checkSubject(u.SSOSubject); err != nil {
+				errs = append(errs, fmt.Errorf("user %q sso_subject %w", u.Name, err))
+			} else if prev, ok := seenSubject[u.SSOSubject]; ok {
+				// Any status, as for uids: a disabled account still says whose it
+				// was, and the same person on two accounts is a typo either way.
+				errs = append(errs, fmt.Errorf("users %q and %q have the same sso_subject — one person cannot be two accounts", prev, u.Name))
+			} else {
+				seenSubject[u.SSOSubject] = u.Name
+			}
+		}
 		if !validName(u.Name) {
 			errs = append(errs, fmt.Errorf("invalid user name %q (must match %s)", u.Name, reName))
 		}

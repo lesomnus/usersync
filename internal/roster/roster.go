@@ -402,6 +402,15 @@ type User struct {
 	FullName string `yaml:"full_name,omitempty"`
 	Status   Status `yaml:"status,omitempty"`
 
+	// SSOSubject is who this account's person is at the identity provider a web
+	// front end signs people in with: the provider's `sub` for them. Optional.
+	// usersync does nothing with it but check it and print it (`usersync
+	// roster`); a consumer that signs people in (darak) decides what it means.
+	// Declared here, beside the uid, because which person an account belongs to
+	// is the same kind of decision as which number it has: made once, in review,
+	// and never from a running program — the live overlay cannot set it.
+	SSOSubject string `yaml:"sso_subject,omitempty"`
+
 	// Profile names a profile (from Roster.Profiles) this user inherits policy
 	// from. Empty falls back to the "default" profile if one is declared, else the
 	// built-in defaults. A user's own fields always win over the profile's.

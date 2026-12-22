@@ -24,8 +24,10 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths: *paths
 
+# Read-only for every job: the pull request's build and tests are code nobody
+# has merged. `push` alone writes to the registry and signs (below).
 permissions:
-  packages: write
+  contents: read
 
 env:
   TAG: edge
@@ -131,6 +133,10 @@ jobs:
     needs: [build, integration, integration-busybox, mount, lint]
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # to push both images, and their SBOMs beside them
+      id-token: write # to sign the SBOMs, keyless, as this workflow on this ref
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-qemu-action@v4
@@ -156,6 +162,7 @@ jobs:
             *.cache-from=type=gha
 
       - name: Push
+        id: push
         uses: docker/bake-action@v7
         with:
           source: .
@@ -170,3 +177,16 @@ jobs:
             smb.platform=linux/amd64
             smb.platform=linux/arm64
             smb.output=type=registry
+
+      # A CycloneDX SBOM on each image, by the digest just pushed: a plain
+      # referrer and a keyless cosign attestation (lesomnus/usersync#45). Both
+      # images are multi-platform; the SBOM is of linux/amd64. Nothing is
+      # bundled out of a scan's sight, so there is no source scan; the binaries
+      # carry their module lists but no license files, which the module proxy has.
+      - name: SBOM
+        uses: lesomnus/sbom-attach@08dc096ad211b6ea69f0c98fc315f091db58947e # v1.0.0
+        with:
+          images: |
+            ghcr.io/lesomnus/usersync@${{ fromJSON(steps.push.outputs.metadata)['app']['containerimage.digest'] }}
+            ghcr.io/lesomnus/usersync-smb@${{ fromJSON(steps.push.outputs.metadata)['smb']['containerimage.digest'] }}
+          go-remote-licenses: "true"

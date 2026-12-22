@@ -542,3 +542,50 @@ func TestReadAllLoads(t *testing.T) {
 		t.Fatalf("read_all / read_all_exempt not decoded: %+v", ro.Groups)
 	}
 }
+
+// sso_subject is optional, is read as written, and names one account at most.
+func TestSSOSubject(t *testing.T) {
+	ro, err := Load(strings.NewReader("users:\n  - { name: a, uid: 3001, sso_subject: 01a08b1a-3bb3-8fbb-9102-f4c0ebcc253c }\n  - { name: b, uid: 3002 }\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ro.Users[0].SSOSubject; got != "01a08b1a-3bb3-8fbb-9102-f4c0ebcc253c" {
+		t.Errorf("sso_subject = %q", got)
+	}
+	if ro.Users[1].SSOSubject != "" {
+		t.Errorf("sso_subject of a user who has none = %q", ro.Users[1].SSOSubject)
+	}
+	if _, err := ro.Validate(testClassifier(), PolicyError); err != nil {
+		t.Fatalf("a valid sso_subject was refused: %v", err)
+	}
+
+	for _, bad := range []string{" x", "x ", "a b", "a\tb", "a\nb", "a\x00b", "a\u00a0b", strings.Repeat("x", 256)} {
+		ro := &Roster{Users: []User{{Name: "a", UID: 3001, SSOSubject: bad}}}
+		if _, err := ro.Validate(testClassifier(), PolicyError); err == nil || !strings.Contains(err.Error(), "sso_subject") {
+			t.Errorf("sso_subject %q: err = %v, want a refusal naming sso_subject", bad, err)
+		}
+	}
+	ok := &Roster{Users: []User{{Name: "a", UID: 3001, SSOSubject: strings.Repeat("x", 255)}}}
+	if _, err := ok.Validate(testClassifier(), PolicyError); err != nil {
+		t.Errorf("a 255-byte sso_subject was refused: %v", err)
+	}
+
+	// The same person on two accounts, whatever the second one's status.
+	for _, st := range []Status{Active, Disabled, Reserved} {
+		ro := &Roster{Users: []User{
+			{Name: "a", UID: 3001, SSOSubject: "s1"},
+			{Name: "b", UID: 3002, SSOSubject: "s1", Status: st},
+		}}
+		if _, err := ro.Validate(testClassifier(), PolicyError); err == nil || !strings.Contains(err.Error(), "same sso_subject") {
+			t.Errorf("status %v: err = %v, want a duplicate sso_subject refusal", st, err)
+		}
+	}
+}
+
+// The live overlay cannot say whose an account is: that is git's alone.
+func TestOverlayCannotSetSSOSubject(t *testing.T) {
+	_, err := LoadOverlay(strings.NewReader(`{"generation": 1, "users": [{"name": "a", "status": "disabled", "sso_subject": "s1"}]}`))
+	if err == nil {
+		t.Fatal("an overlay carrying sso_subject was accepted")
+	}
+}

@@ -132,6 +132,9 @@ func renderAnnotated(e *effective) string {
 		if u.FullName != "" {
 			line(4, "full_name: "+yamlScalar(u.FullName), "git")
 		}
+		if u.SSOSubject != "" {
+			line(4, "sso_subject: "+yamlScalar(u.SSOSubject), "git")
+		}
 		if st, ok := e.Merged.Disabled[u.Name]; ok {
 			line(4, "status: "+u.Status.String(), stampComment("live", st))
 		} else {

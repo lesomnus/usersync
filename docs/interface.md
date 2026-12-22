@@ -191,6 +191,7 @@ is exactly as before (no `source`).
 | `users[].status` | `"active"` \| `"disabled"` \| `"reserved"` | |
 | `users[].home` | bool | whether `<home>/<user>` is provisioned |
 | `users[].quota` | uint64 bytes, omitted if unlimited | `0` is a limit (no space), not "unlimited" |
+| `users[].sso_subject` | string, omitted if not declared | the person's `sub` at the web's identity provider, exactly as git declares it (never from the overlay). Unique across users. usersync gives it no meaning. |
 | `groups[].live` | object, omitted if the overlay did not change this group | `{members, owners, readers}`, each `{added: string[], removed: string[]}`: the overlay entries **applied** to this group. The lists above already include them. |
 | `users[].status_origin` | `"live"`, omitted otherwise | the overlay, not git, disabled this account |
 | `source` | object, only when `overlay:` is configured | what this output was built from |
@@ -204,7 +205,8 @@ Also guaranteed: groups and users come out in roster order, and list fields are
 
 Pinned by: `internal/integration` `TestInterfaceRosterOutput`, byte for byte;
 `TestInterfaceRosterWithOverlay` and `internal/cmd` `TestRosterView*` for the
-overlay fields and `shares` (`TestRosterViewShares`).
+overlay fields, `shares` (`TestRosterViewShares`) and `sso_subject`
+(`TestRosterViewSSOSubject`).
 
 `roster --annotated` prints the same effective roster as YAML for a person, each
 entry commented with its origin (`# git`, `# live · <by> · <at>`) and each git

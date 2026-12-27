@@ -4,9 +4,9 @@ go 1.26.2
 
 require (
 	github.com/goccy/go-yaml v1.19.2
-	github.com/lesomnus/mkot v0.0.0-20261206202930-9b30897e7a7a
-	github.com/lesomnus/mkot/pretty v0.0.0-20261206202930-9b30897e7a7a
-	github.com/lesomnus/otx v0.0.0-20261206203043-a17d4e026b4a
+	github.com/lesomnus/mkot v0.0.0-20261216151957-49154bad5785
+	github.com/lesomnus/mkot/pretty v0.0.0-20261216151957-49154bad5785
+	github.com/lesomnus/otx v0.0.0-20261216153014-2e0be8e6d728
 	github.com/lesomnus/xli v0.0.0-20261123042429-3e6291b33598
 	github.com/lesomnus/z v0.0.0-20260907061127-c3858eb05878
 	github.com/stretchr/testify v1.12.1

@@ -91,6 +91,22 @@ func TestAnonymousShares(t *testing.T) {
 	if m := octal(t, team, "create mask"); m&0o007 != 0 {
 		t.Errorf("private team files must not be reachable by other, got %04o", m)
 	}
+
+	// The group is forced only where everyone connected is a member. On an
+	// anonymous share any account connects, and a forced primary group would
+	// give each of them the team's group bits: a non-member would write a
+	// folder that is only world-READABLE (usersync#55).
+	if team["force group"] != "team" {
+		t.Errorf("private team must force its group, got %q", team["force group"])
+	}
+	for name, sec := range map[string]map[string]string{"pub-r": r, "pub-w": w} {
+		if v, ok := sec["force group"]; ok {
+			t.Errorf("%s forces group %q; an anonymous share admits non-members and must not", name, v)
+		}
+		if m := octal(t, sec, "force directory mode"); m&0o2000 == 0 {
+			t.Errorf("%s must keep setgid on new directories (it is what makes new files the team's), got %04o", name, m)
+		}
+	}
 }
 
 // Declaring a reader group changes nothing in smb.conf.

@@ -163,6 +163,9 @@ type groupView struct {
 	Anonymous string `json:"anonymous"`
 	// Shares are the folders this group lends (usersync#35), absent when none.
 	Shares []shareView `json:"shares,omitempty"`
+	// Folders are the subfolders of this group's folder that another group
+	// owns (usersync#54), absent when none.
+	Folders []folderView `json:"folders,omitempty"`
 	// Live is the overlay's part in this group's lists, when it has one.
 	Live *liveView `json:"live,omitempty"`
 }
@@ -182,6 +185,21 @@ type shareView struct {
 	// Create is true when usersync makes the folder if it is missing
 	// (usersync#39). Absent otherwise.
 	Create bool `json:"create,omitempty"`
+}
+
+// folderView is one subfolder of a group's folder owned by another group:
+// <groups>/<this group>/<path> is root:<group>.
+type folderView struct {
+	Path  string `json:"path"`
+	Group string `json:"group"`
+}
+
+func newFolderViews(folders []roster.Folder) []folderView {
+	var out []folderView
+	for _, f := range folders {
+		out = append(out, folderView{Path: f.Path, Group: f.Group})
+	}
+	return out
 }
 
 func newShareViews(shares []roster.Share) []shareView {
@@ -238,6 +256,7 @@ func newRosterView(e *effective, homeBase string, l fsops.ViewLayout) rosterView
 			All:       g.All.IsSet(),
 			ReadAll:   g.ReadAll,
 			Shares:    newShareViews(g.Shares),
+			Folders:   newFolderViews(g.Folders),
 			Live:      newLiveView(e.Merged.Live[g.Name]),
 		})
 	}

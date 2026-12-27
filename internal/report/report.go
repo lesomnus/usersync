@@ -155,6 +155,8 @@ func glyph(k reconcile.Kind) string {
 		reconcile.AddSmb, reconcile.EnableUser, reconcile.EnsureHome, reconcile.MountShare,
 		reconcile.CreateShareSource:
 		return "+"
+	case reconcile.EnsureFolder:
+		return "~"
 	case reconcile.UpdateUserGroups, reconcile.SetGroupAdmins, reconcile.SetGroupReaders,
 		reconcile.SetUserQuota:
 		return "~"
@@ -162,7 +164,8 @@ func glyph(k reconcile.Kind) string {
 		return "-"
 	case reconcile.RefuseGroup, reconcile.RefuseUser:
 		return "!"
-	case reconcile.OrphanGroup, reconcile.OrphanUser, reconcile.ReservedPresent, reconcile.ShareBlocked:
+	case reconcile.OrphanGroup, reconcile.OrphanUser, reconcile.ReservedPresent, reconcile.ShareBlocked,
+		reconcile.FolderBlocked:
 		return "·"
 	default:
 		return "?"
@@ -174,7 +177,8 @@ func isGroupKind(k reconcile.Kind) bool {
 	switch k {
 	case reconcile.CreateGroup, reconcile.RefuseGroup, reconcile.OrphanGroup,
 		reconcile.SetGroupAdmins, reconcile.SetGroupReaders,
-		reconcile.MountShare, reconcile.UnmountShare, reconcile.ShareBlocked, reconcile.CreateShareSource:
+		reconcile.MountShare, reconcile.UnmountShare, reconcile.ShareBlocked, reconcile.CreateShareSource,
+		reconcile.EnsureFolder, reconcile.FolderBlocked:
 		return true
 	default:
 		return false

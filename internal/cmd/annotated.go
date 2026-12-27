@@ -119,6 +119,13 @@ func renderAnnotated(e *effective) string {
 				line(6, text+" }", "git")
 			}
 		}
+		// So are folders.
+		if len(g.Folders) > 0 {
+			line(4, "folders:", "")
+			for _, f := range g.Folders {
+				line(6, fmt.Sprintf("- { path: %s, group: %s }", yamlScalar(f.Path), yamlScalar(f.Group)), "git")
+			}
+		}
 	}
 
 	if len(ro.Users) == 0 {

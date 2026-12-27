@@ -295,8 +295,8 @@ func NewCmdWatch() *xli.Command {
 						cmd.Println("watch: a share's loan ended")
 						reapply, changed = "for a share that ended", true
 					} else if due(retry, now) {
-						cmd.Printf("watch: retrying %d blocked share(s)\n", blocked)
-						reapply, changed = "to retry blocked shares", true
+						cmd.Printf("watch: retrying %d blocked share(s) or folder(s)\n", blocked)
+						reapply, changed = "to retry blocked shares and folders", true
 					}
 					if changed {
 						cycle(reapply)

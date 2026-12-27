@@ -323,6 +323,64 @@ is mounted here, and `roster` prints `shares` with `until` resolved to the
 instant it ends (and `"create": true` when set)
 ([docs/interface.md](./docs/interface.md)).
 
+### A folder another team writes: `folders`
+
+A folder everybody may read (`anonymous: read`) is written by its members only.
+When one team should keep one subfolder of it up to date, listing that whole
+team among the members gives them the rest of the folder too, and the list has
+to be kept in step with the team by hand. Instead the folder is given to the
+team (usersync#54):
+
+```yaml
+groups:
+  - name: public
+    gid: 19999
+    anonymous: read
+    members: [alice]
+    folders:
+      - path: reports         # <groups>/public/reports — relative to public's folder
+        group: team-a         # is root:team-a, with public's folder mode (2775)
+  - name: team-a
+    gid: 10001
+    members: [bob, carol]
+```
+
+Nothing is mounted. The grant is the directory's own group: team-a's members
+write `reports` by the group bits, over SMB and the web alike, setgid carries
+team-a's gid to whatever is made inside, and everybody else goes on reading it
+as they read the rest of `public`. Who may write follows team-a's membership
+from then on, with nothing more to edit here.
+
+- **A missing folder is made** (`root:team-a`, `2775`; any missing directory on
+  the way is `public`'s).
+- **A folder that already holds things is handed over, once.** A directory
+  inside that still belongs to `public` is of no use to team-a, so when the
+  folder's group is not the declared one, every entry inside that has the
+  folder's current group is given the new one — the folder itself last — and
+  nothing else is touched: not the owning user, not a mode, not an entry of some
+  third group. Links are re-owned themselves and never followed, and the walk
+  stays on one filesystem. `plan` shows `ensure-folder public/reports` with the
+  reason; after that the folder costs one `lstat` a run.
+- **Blocked** when a symbolic link, or something that is not a directory, is on
+  the way or in its place: `folder-blocked`, a notice. `watch` tries again every
+  minute, as it does for a blocked share.
+- **Removing the entry leaves the folder as it is** — still team-a's. To give
+  it back, declare `group: public`: the same hand-over, the other way.
+- **Only on an `anonymous: read` group.** Under a private folder team-a could
+  not get past the parent directory; that case is a share, above. Under
+  `anonymous: write` everybody writes already.
+- **Validation** also refuses: a `path` that is empty, absolute, not clean, or
+  has a `.`, `..` or `.trash` component; an undeclared `group`; two folders of
+  one group that nest; and a folder that nests with a folder the group lends or
+  a place it receives a share.
+- **Where it runs:** on the pod that applies the shared tree. `--nss-only`
+  drops the folder actions; the result is on the shared volume either way.
+- Folders are **git-only**. The live overlay refuses the key.
+
+`explain` lists the folders a group gives and the ones it owns, and whether each
+is as declared here; `roster` prints `folders`
+([docs/interface.md](./docs/interface.md)).
+
 ### Editing membership from a program
 
 `usersync member` is for callers that are not a person — a web UI, a script. It

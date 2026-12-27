@@ -75,6 +75,18 @@ type Share struct {
 	SourceMissing bool
 }
 
+// Folder is one declared folder as found (usersync#54), keyed in State.Folders
+// by "<owner>/<path>".
+type Folder struct {
+	// Exists: it is there, a directory reached without a link.
+	Exists bool
+	// GID and Perm are its group and mode (setgid folded in as 0o2000).
+	GID  uint32
+	Perm uint32
+	// Blocked is why it cannot be made or handed over ("" if it can).
+	Blocked string
+}
+
 // Smb is an actual SMB (tdbsam) account and whether it is enabled.
 type Smb struct {
 	Name    string
@@ -108,6 +120,12 @@ type State struct {
 	Shares      map[string]Share
 	SharesKnown bool
 
+	// Folders is every declared folder as found. FoldersKnown is false when
+	// nothing looked (no filesystem to look at), so that silence is not read as
+	// "every folder is missing".
+	Folders      map[string]Folder
+	FoldersKnown bool
+
 	// Now is when this state was observed. A share's `until` is compared with
 	// it, which keeps the reconciler a function of its inputs: the clock is one
 	// more thing collected, not something it reads. The zero value is before
@@ -124,5 +142,6 @@ func New() *State {
 		AllUsers:  map[string]uint32{},
 		AllGroups: map[string]uint32{},
 		Shares:    map[string]Share{},
+		Folders:   map[string]Folder{},
 	}
 }

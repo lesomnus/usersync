@@ -112,7 +112,7 @@ var errRefusals = errors.New("apply completed but roster contains refusals requi
 // applyRoster is runApplyOnce on a roster already loaded, so `watch` can load
 // once and use the same effective roster for apply, shares and sessions.
 //
-// blocked is how many shares the run left unmounted (sharesLeftBlocked), which
+// blocked is how many shares and folders the run left undone (sharesLeftBlocked), which
 // `watch` retries on its own clock (usersync#39). It is meaningful whenever
 // the actions ran, errors or not, and -1 when the run stopped before running
 // any (nothing was learnt about the shares).
@@ -156,6 +156,7 @@ func applyRoster(ctx context.Context, cmd *xli.Command, c *config.Config, ro *ro
 		Quota:      qc,
 		Warn:       errW(cmd),
 		Shares:     reconcile.Shares(ro),
+		Folders:    reconcile.Folders(ro),
 		// The web pod has samba-common-bin (smbpasswd/ntlm_auth) but not pdbedit, so
 		// reading tdbsam would fail; NSS-only does not reconcile it anyway.
 		SmbOptional: nssOnly,
@@ -215,8 +216,11 @@ func applyRoster(ctx context.Context, cmd *xli.Command, c *config.Config, ro *ro
 
 // sharesLeftBlocked counts the shares a run left unmounted: each one reported
 // blocked (a missing folder without `create`, a point with files in it, a
-// link in the way), and each whose mount or folder-making failed. results is
-// index-aligned with actions, as Deps.Apply returns it.
+// link in the way), and each whose mount or folder-making failed. A declared
+// folder (usersync#54) left undone counts the same way — reported blocked, or
+// its making or handing over failed — since what unblocks it is the same kind
+// of thing: somebody moving a link out of the way. results is index-aligned
+// with actions, as Deps.Apply returns it.
 func sharesLeftBlocked(actions []reconcile.Action, results []error) int {
 	n := 0
 	for i, a := range actions {
@@ -224,6 +228,10 @@ func sharesLeftBlocked(actions []reconcile.Action, results []error) int {
 		case a.Kind == reconcile.ShareBlocked:
 			n++
 		case a.Kind == reconcile.MountShare && i < len(results) && results[i] != nil:
+			n++
+		case a.Kind == reconcile.FolderBlocked:
+			n++
+		case a.Kind == reconcile.EnsureFolder && i < len(results) && results[i] != nil:
 			n++
 		}
 	}

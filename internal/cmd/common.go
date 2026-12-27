@@ -339,6 +339,18 @@ func (p printFS) EnsureShareSource(l fsops.ViewLayout, s fsops.Share) error {
 	return nil
 }
 
+func (printFS) ReadFolders(fsops.ViewLayout, []fsops.Folder) map[string]fsops.FolderProbe {
+	return nil
+}
+
+func (p printFS) EnsureFolder(l fsops.ViewLayout, f fsops.Folder) error {
+	dir := f.Dir(l.Groups)
+	fmt.Fprintf(p.w, "    mkdir -p %s  # each missing directory on the way: chown 0:%d, chmod %o\n", dir, f.OwnerGID, f.OwnerPerm)
+	fmt.Fprintf(p.w, "    # if its group is not %d: inside it, give what has the folder's present group to %d (links not followed, other filesystems not entered), then:\n", f.GID, f.GID)
+	fmt.Fprintf(p.w, "    chgrp %d %s && chmod %o %s\n", f.GID, dir, f.OwnerPerm, dir)
+	return nil
+}
+
 func (p printFS) MountShare(l fsops.ViewLayout, s fsops.Share) error {
 	fmt.Fprintf(p.w, "    mkdir -p %s && mount --rbind -o X-mount.idmap='<%d→%d>' %s %s\n", s.Point(l.Groups), s.OwnerGID, s.ToGID, s.Source(l.Groups), s.Point(l.Groups))
 	return nil
@@ -377,9 +389,10 @@ func dryDeps(c *config.Config, w io.Writer) (executor.Deps, error) {
 // collectActual gathers filtered actual state (with home/group-folder existence)
 // using the given runner-backed backends. smbOptional degrades an SMB scan
 // failure (e.g. pdbedit needs root) to a warning for the read-only commands.
-// shares are the declared shares to probe (reconcile.Shares); nil for a command
-// that does not compare against a roster.
-func collectActual(ctx context.Context, c *config.Config, r run.Runner, cls *idrange.Classifier, smbOptional bool, warn io.Writer, shares []fsops.Share) (*state.State, error) {
+// shares and folders are the declared shares and folders to look at
+// (reconcile.Shares, reconcile.Folders); nil for a command that does not
+// compare against a roster.
+func collectActual(ctx context.Context, c *config.Config, r run.Runner, cls *idrange.Classifier, smbOptional bool, warn io.Writer, shares []fsops.Share, folders []fsops.Folder) (*state.State, error) {
 	p, s, err := backends(c, r)
 	if err != nil {
 		return nil, err
@@ -397,6 +410,7 @@ func collectActual(ctx context.Context, c *config.Config, r run.Runner, cls *idr
 		Warn:        warn,
 		Quota:       qc,
 		Shares:      shares,
+		Folders:     folders,
 	})
 }
 

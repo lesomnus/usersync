@@ -137,12 +137,15 @@ Pinned by: `internal/fsops` `TestReadShares`, `TestMountShareCommands`,
 
 - `[homes]`: path `<home>/%U`, `valid users = %S`, masks `0600`/`0700`.
 - `[<team>]` for every group, sorted by name: path `<groups>/<team>`, comment
-  from `description`, `force group = <team>`, masks matching section 1.
-  - Private (`anonymous: none`): `valid users = @<team>`. **Readers are not
-    admitted here.** They see the team through its view, in their group's
+  from `description`, masks matching section 1.
+  - Private (`anonymous: none`): `valid users = @<team>`, `force group =
+    <team>`. **Readers are not admitted here.** They see the team through its view, in their group's
     `[<reader>.read]` share.
   - Anonymous (`read`/`write`): any account may connect, `guest ok = no`. Access
-    without an account is web-only.
+    without an account is web-only. **No `force group`:** it would make the
+    team's gid every connected account's primary group, and a non-member would
+    write an `anonymous: read` folder. Who writes is decided by the mode bits,
+    as on the web; new files are the team's by the folder's setgid bit.
 - `[<reader>.read]`, only with `paths.views`, for every group that is somebody's
   reader: path `<views>/<reader>`, `read only = yes`, `valid users = @<reader>`,
   `guest ok = no`. It holds the reader's views and nothing else. A group name

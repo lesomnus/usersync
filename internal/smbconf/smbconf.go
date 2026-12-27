@@ -96,7 +96,21 @@ func Render(groups []roster.Group, homeBase, groupsBase, viewsBase string) strin
 			// anonymous access is a web capability, never an SMB one.
 			b.WriteString("   guest ok = no\n")
 		}
-		fmt.Fprintf(&b, "   force group = %s\n", name)
+		// `force group` makes the team's gid the PRIMARY group of everyone
+		// connected, so it is only written where everyone connected is a
+		// member: a private share (`valid users = @team`). There it is a second
+		// guard, behind setgid, that what is made belongs to the team.
+		//
+		// On an anonymous share any account may connect, and forcing the group
+		// would hand each of them the team's group bits — a non-member could
+		// write a folder that is `anonymous: read` (2775), which the mode bits
+		// say only members write (usersync#55). So the group is not forced
+		// there: a member writes through their own membership, everyone else is
+		// "other", and setgid on the folder (kept at any depth by `force
+		// directory mode` below) is what makes new files the team's.
+		if g.Anonymous == roster.AnonNone {
+			fmt.Fprintf(&b, "   force group = %s\n", name)
+		}
 		// Samba computes a new object's mode as (base & mask) | force, where base
 		// comes from the DOS attributes — SMB carries no unix mode. The base is
 		// 0666 for files (0766 once the archive attribute maps onto the owner

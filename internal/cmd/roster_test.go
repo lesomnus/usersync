@@ -330,3 +330,43 @@ func TestRosterViewSSOSubject(t *testing.T) {
 		t.Errorf("missing %q in:\n%s", want, got)
 	}
 }
+
+// `roster` prints a group's declared folders as written, and leaves the key
+// out for a group that has none (usersync#54).
+func TestRosterViewFolders(t *testing.T) {
+	e := testEffective(t, `groups:
+  - name: public
+    gid: 19999
+    anonymous: read
+    folders:
+      - { path: reports, group: team-a }
+      - { path: media/raw, group: team-b }
+  - name: team-a
+    gid: 10001
+  - name: team-b
+    gid: 10002
+`, "")
+	b, err := json.Marshal(newRosterView(e, "/srv/h", (&config.Config{Paths: config.PathsConfig{Groups: "/srv/g"}}).ViewLayout()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Groups []map[string]json.RawMessage `json:"groups"`
+	}
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]map[string]json.RawMessage{}
+	for _, g := range got.Groups {
+		var name string
+		_ = json.Unmarshal(g["name"], &name)
+		byName[name] = g
+	}
+	const want = `[{"path":"reports","group":"team-a"},{"path":"media/raw","group":"team-b"}]`
+	if s := string(byName["public"]["folders"]); s != want {
+		t.Errorf("public folders = %s\nwant            %s", s, want)
+	}
+	if _, has := byName["team-a"]["folders"]; has {
+		t.Error("team-a prints a folders key; it declares none")
+	}
+}

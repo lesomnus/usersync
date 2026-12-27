@@ -38,7 +38,7 @@ func NewCmdAudit() *xli.Command {
 			// name resolves to — so an unavailable pdbedit is only a warning and the
 			// command stays runnable without root.
 			runner := run.Exec{}
-			actual, err := collectActual(ctx, c, runner, cls, true, errW(cmd), nil)
+			actual, err := collectActual(ctx, c, runner, cls, true, errW(cmd), nil, nil)
 			if err != nil {
 				return err
 			}

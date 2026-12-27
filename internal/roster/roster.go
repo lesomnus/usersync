@@ -343,6 +343,10 @@ type Group struct {
 	// Shares lend subdirectories of this group's folder to other groups,
 	// read-write, by an id-mapped mount — see Share (usersync#35).
 	Shares []Share `yaml:"shares,omitempty"`
+
+	// Folders are subdirectories of this group's folder that another group
+	// owns and writes, where they are — see Folder (usersync#54).
+	Folders []Folder `yaml:"folders,omitempty"`
 }
 
 // readAllReaches reports whether read_all group r reads g without being named.

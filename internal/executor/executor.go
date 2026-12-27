@@ -49,6 +49,8 @@ type CollectOpts struct {
 	// Shares are the declared shares (reconcile.Shares) whose mount state is
 	// probed; every share mount under the group root is found regardless.
 	Shares []fsops.Share
+	// Folders are the declared folders (reconcile.Folders) to look at.
+	Folders []fsops.Folder
 }
 
 // Collect gathers the actual State from the account and SMB backends, filtered
@@ -139,6 +141,13 @@ func Collect(ctx context.Context, p provider.Provider, s samba.Samba, cls *idran
 		} else if opts.Warn != nil {
 			fmt.Fprintf(opts.Warn, "warning: shares unavailable (mount table): %v\n", err)
 		}
+	}
+	// Declared folders: a stat of each (usersync#54).
+	if opts.FS != nil {
+		for k, p := range opts.FS.ReadFolders(layoutOf(opts.Views, opts.GroupsBase), opts.Folders) {
+			out.Folders[k] = state.Folder{Exists: p.Exists, GID: p.GID, Perm: p.Perm, Blocked: p.Blocked}
+		}
+		out.FoldersKnown = true
 	}
 	for name, a := range accts {
 		out.Smb[name] = state.Smb{Name: a.Name, Enabled: a.Enabled}
@@ -273,6 +282,18 @@ func (d Deps) one(ctx context.Context, a reconcile.Action) error {
 		}
 		return d.FS.MountShare(l, *a.Share)
 
+	case reconcile.EnsureFolder:
+		// The opposite of a share: this is a directory on the shared tree and
+		// nothing namespace-local, so, like the group folders, it is the SMB
+		// server's to make. `--nss-only` never gets here (nssOnlyActions).
+		if a.Folder == nil {
+			return fmt.Errorf("%s %s carries no folder", a.Kind, a.Name)
+		}
+		if d.PosixOnly {
+			return nil
+		}
+		return d.FS.EnsureFolder(layoutOf(d.Views, d.GroupsBase), *a.Folder)
+
 	case reconcile.SetGroupAdmins:
 		// A backend with no gshadow reports ErrUnsupported. That is not a failed
 		// action: nothing went wrong and retrying will not help, so it is
@@ -317,7 +338,7 @@ func (d Deps) one(ctx context.Context, a reconcile.Action) error {
 
 	case reconcile.ReservedPresent, reconcile.OrphanUser,
 		reconcile.RefuseUser, reconcile.RefuseGroup, reconcile.OrphanGroup,
-		reconcile.ShareBlocked:
+		reconcile.ShareBlocked, reconcile.FolderBlocked:
 		return nil // report-only / notice; no mutation
 
 	default:

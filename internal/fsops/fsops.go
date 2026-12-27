@@ -46,6 +46,14 @@ type FS interface {
 	MountShare(l ViewLayout, s Share) error
 	// UnmountShare takes down the share mount at <groups>/<key>, lazily.
 	UnmountShare(l ViewLayout, key string) error
+
+	// ReadFolders looks at each declared folder: whether it is there, and its
+	// group and mode (folder.go). Keys are Folder.Key: "<owner>/<path>".
+	ReadFolders(l ViewLayout, want []Folder) map[string]FolderProbe
+	// EnsureFolder makes one declared folder exist with its declared group and
+	// the declaring group's folder mode, handing over what it holds when its
+	// group changes.
+	EnsureFolder(l ViewLayout, f Folder) error
 }
 
 // OS is the real filesystem implementation.

@@ -62,11 +62,13 @@ func NewCmdExplain() *xli.Command {
 			if viewsErr == nil {
 				viewsErr = sharesErr
 			}
+			folders := fs.ReadFolders(c.ViewLayout(), reconcile.Folders(ro))
 
 			out := make([]groupExplain, 0, len(groups))
 			for _, g := range groups {
 				e := explainGroup(fs, ro, c.ViewLayout(), g, views)
 				e.Lends, e.Receives = explainShares(ro, c.ViewLayout(), g.Name, shares, time.Now())
+				e.Folders, e.Owns = explainFolders(ro, c.ViewLayout(), g.Name, folders)
 				out = append(out, e)
 			}
 			if jsonRequested(cmd) {
@@ -120,6 +122,9 @@ func pickGroups(ro *roster.Roster, names []string) ([]roster.Group, error) {
 	for _, s := range ro.Shares() {
 		involved[s.Owner], involved[s.To] = true, true
 	}
+	for _, f := range ro.Folders() {
+		involved[f.Owner], involved[f.Group] = true, true
+	}
 	var out []roster.Group
 	for _, g := range ro.Groups {
 		if involved[g.Name] {
@@ -159,6 +164,65 @@ type groupExplain struct {
 	// as Readers and Reads are. Absent when there are none.
 	Lends    []shareExplain `json:"lends,omitempty"`
 	Receives []shareExplain `json:"receives,omitempty"`
+	// Folders are the subfolders of this group's folder that another group
+	// owns, and Owns the subfolders of other groups' folders that this one owns
+	// (usersync#54). Absent when there are none.
+	Folders []folderExplain `json:"folders,omitempty"`
+	Owns    []folderExplain `json:"owns,omitempty"`
+}
+
+// folderExplain is one declared folder as `explain` reports it.
+type folderExplain struct {
+	In     string `json:"in"`     // the group whose folder holds it
+	Folder string `json:"folder"` // <groups>/<in>/<path>
+	Group  string `json:"group"`  // the group declared to own it
+	GID    uint32 `json:"gid"`    // that group's gid
+	Exists bool   `json:"exists"`
+	// OwnerGID and Perm are what is on disk now, when it exists.
+	OwnerGID uint32 `json:"owner_gid"`
+	Perm     uint32 `json:"perm"`
+	// WantPerm is the mode it is held to: the holding group's folder mode.
+	WantPerm uint32 `json:"want_perm"`
+	// Blocked is why it cannot be made or handed over, when it cannot.
+	Blocked string `json:"blocked,omitempty"`
+}
+
+// explainFolders lists the declared folders inside group's folder, and the ones
+// group owns inside others'.
+func explainFolders(ro *roster.Roster, l fsops.ViewLayout, group string, probes map[string]fsops.FolderProbe) (holds, owns []folderExplain) {
+	for _, f := range reconcile.Folders(ro) {
+		if f.Owner != group && f.Group != group {
+			continue
+		}
+		p := probes[f.Key()]
+		e := folderExplain{
+			In: f.Owner, Folder: f.Dir(l.Groups), Group: f.Group, GID: f.GID,
+			Exists: p.Exists, OwnerGID: p.GID, Perm: p.Perm, WantPerm: f.OwnerPerm, Blocked: p.Blocked,
+		}
+		if f.Owner == group {
+			holds = append(holds, e)
+		}
+		if f.Group == group && f.Owner != group {
+			owns = append(owns, e)
+		}
+	}
+	return holds, owns
+}
+
+// folderStatus is a declared folder's state in a line of `explain`.
+func folderStatus(f folderExplain) string {
+	switch {
+	case f.Blocked != "":
+		return "NOT DONE — " + f.Blocked
+	case !f.Exists:
+		return "MISSING — the next apply makes it"
+	case f.OwnerGID != f.GID:
+		return fmt.Sprintf("group is gid %d — the next apply hands it over", f.OwnerGID)
+	case f.Perm != f.WantPerm:
+		return fmt.Sprintf("mode=%04o, want %04o — the next apply sets it", f.Perm, f.WantPerm)
+	default:
+		return fmt.Sprintf("mode=%04o", f.Perm)
+	}
 }
 
 // shareExplain is one share as `explain` reports it.
@@ -307,5 +371,11 @@ func printExplain(cmd *xli.Command, e groupExplain) {
 	}
 	for _, s := range e.Receives {
 		cmd.Printf("  receives %s from %s (%s) at %s   %s\n", s.Folder, s.From, shareTerm(s), s.Mount, shareStatus(s))
+	}
+	for _, f := range e.Folders {
+		cmd.Printf("  folder   %s is %s's to write (gid=%d)   %s\n", f.Folder, f.Group, f.GID, folderStatus(f))
+	}
+	for _, f := range e.Owns {
+		cmd.Printf("  owns     %s, in %s's folder   %s\n", f.Folder, f.In, folderStatus(f))
 	}
 }

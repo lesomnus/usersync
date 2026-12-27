@@ -123,6 +123,15 @@ func (f fakeFS) EnsureShareSource(l fsops.ViewLayout, s fsops.Share) error {
 	return nil
 }
 
+func (f fakeFS) ReadFolders(fsops.ViewLayout, []fsops.Folder) map[string]fsops.FolderProbe {
+	return nil
+}
+
+func (f fakeFS) EnsureFolder(l fsops.ViewLayout, fo fsops.Folder) error {
+	*f.log = append(*f.log, "folder:"+fo.Key()+":"+fo.Group)
+	return nil
+}
+
 func (f fakeFS) MountShare(l fsops.ViewLayout, s fsops.Share) error {
 	*f.log = append(*f.log, fmt.Sprintf("MountShare(%s,%s:%d,%s:%d)", s.Source(l.Groups), s.Owner, s.OwnerGID, s.Point(l.Groups), s.ToGID))
 	return nil
@@ -375,5 +384,33 @@ func TestShareActionsRunInBothPods(t *testing.T) {
 		if strings.Join(log, "\n") != strings.Join(want, "\n") {
 			t.Errorf("posixOnly=%v:\n got %v\nwant %v", posixOnly, log, want)
 		}
+	}
+}
+
+// A declared folder (usersync#54) is on the shared tree, so the SMB server
+// makes it and the web pod (PosixOnly) leaves it alone, as it leaves the group
+// folders; a blocked one is a notice and runs nothing.
+func TestFolderActionsRunOnTheServerOnly(t *testing.T) {
+	folder := fsops.Folder{Owner: "public", OwnerGID: 19999, OwnerPerm: 0o2775, Path: "reports", Group: "team-a", GID: 10001}
+	acts := []reconcile.Action{
+		{Kind: reconcile.EnsureFolder, Name: folder.Key(), GID: 10001, DirPerm: 0o2775, Folder: &folder},
+		{Kind: reconcile.FolderBlocked, Name: "public/x", GID: 10001, Reason: "a link"},
+	}
+	for posixOnly, want := range map[bool]string{false: "folder:public/reports:team-a", true: ""} {
+		var log []string
+		d := newDeps(&log)
+		d.PosixOnly = posixOnly
+		if _, err := d.Apply(context.Background(), acts); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(log, "\n"); got != want {
+			t.Errorf("posixOnly=%v: ran %q; want %q", posixOnly, got, want)
+		}
+	}
+
+	var log []string
+	d := newDeps(&log)
+	if _, err := d.Apply(context.Background(), []reconcile.Action{{Kind: reconcile.EnsureFolder, Name: "public/reports"}}); err == nil {
+		t.Error("an ensure-folder with no folder ran")
 	}
 }

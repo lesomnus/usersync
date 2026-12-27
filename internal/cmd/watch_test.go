@@ -282,4 +282,14 @@ func TestSharesLeftBlocked(t *testing.T) {
 	if got := sharesLeftBlocked(actions[2:4], []error{nil, nil}); got != 0 {
 		t.Errorf("all mounted: %d blocked", got)
 	}
+
+	// A declared folder left undone is retried the same way (usersync#54).
+	folders := []reconcile.Action{
+		{Kind: reconcile.FolderBlocked, Name: "public/x"},
+		{Kind: reconcile.EnsureFolder, Name: "public/p"},
+		{Kind: reconcile.EnsureFolder, Name: "public/q"},
+	}
+	if got := sharesLeftBlocked(folders, []error{nil, boom, nil}); got != 2 {
+		t.Errorf("folders left undone = %d; want 2 (one notice, one that failed)", got)
+	}
 }

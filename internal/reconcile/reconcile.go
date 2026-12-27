@@ -159,6 +159,9 @@ const (
 	UnmountShare      // a share mount that is expired, undeclared or stale: lazy unmount
 	ShareBlocked      // a declared share cannot be mounted (folder missing, point not empty): notice
 	CreateShareSource // a `create` share's folder is missing: make it, as the giver's folder is (usersync#39)
+	// --- folders (usersync#54) ---
+	EnsureFolder  // a declared folder is missing, or its group or mode is not the declared one
+	FolderBlocked // a declared folder cannot be made or handed over (a link in the way): notice
 )
 
 // Class groups kinds by how a report and the idempotency check treat them.
@@ -178,7 +181,7 @@ func (k Kind) Class() Class {
 	switch k {
 	case RefuseGroup, RefuseUser:
 		return Refuse
-	case OrphanGroup, OrphanUser, ReservedPresent, ShareBlocked:
+	case OrphanGroup, OrphanUser, ReservedPresent, ShareBlocked, FolderBlocked:
 		return Notice
 	default:
 		return Change
@@ -229,6 +232,10 @@ func (k Kind) String() string {
 		return "share-blocked"
 	case CreateShareSource:
 		return "create-share-source"
+	case EnsureFolder:
+		return "ensure-folder"
+	case FolderBlocked:
+		return "folder-blocked"
 	default:
 		return "unknown"
 	}
@@ -262,6 +269,11 @@ type Action struct {
 	// the receiving group's. For create-share-source Name is the folder made,
 	// "<owner>/<path>", GID the giving group's, and DirPerm its mode.
 	Share *fsops.Share
+
+	// Folder is the declared folder to make or hand over (ensure-folder), or
+	// that cannot be (folder-blocked). Name is "<owner>/<path>", GID the gid of
+	// the group that is to own it, and DirPerm its mode.
+	Folder *fsops.Folder
 }
 
 // Reconcile computes the actions to converge actual to desired. The classifier
@@ -394,6 +406,10 @@ func Reconcile(desired *roster.Roster, actual *state.State, cls *idrange.Classif
 	// a tree that already holds an id-mapped mount — which a share received by
 	// that team is. See reconcileShares.
 	shareDown, shareUp := reconcileShares(desired, actual, readerActions)
+	// Declared folders (usersync#54) go first of the three. They are plain
+	// directories inside a group folder that exists by now, and the roster
+	// refuses one that nests with a share, so no mount is in their way.
+	out = append(out, reconcileFolders(desired, actual)...)
 	out = append(out, shareDown...)
 	out = append(out, readerActions...)
 	out = append(out, shareUp...)

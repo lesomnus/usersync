@@ -31,6 +31,9 @@ func TestNSSOnlyActionsKeepsPosixDropsShared(t *testing.T) {
 		reconcile.AddSmb, reconcile.EnableUser,
 		reconcile.DisableUser, reconcile.EnsureHome, reconcile.SetUserQuota,
 		reconcile.ClearUserQuota,
+		// A declared folder is a directory on the shared tree, as a group
+		// folder is: the SMB server's to make, and to report (usersync#54).
+		reconcile.EnsureFolder, reconcile.FolderBlocked,
 	}
 
 	var in []reconcile.Action

@@ -43,13 +43,15 @@ and not contain either.
 | `<views>/<reader>` | the directory a reader group's views live in (1.1) | `root:<reader>` | `0750` |
 | `<views>/<reader>/<team>` | a reader group's read-only **view** of `<team>` (1.1) | as `<team>`, seen through the mapping | as `<team>`, read-only |
 | `<groups>/<to>/<at>` | a folder **lent** to `<to>` by another group, `<groups>/<owner>/<path>` (1.2) | as the lent folder, seen through the mapping | as the lent folder, read-write; the mountpoint underneath is `2770 root:<to>` |
+| `<groups>/<owner>/<path>` | a folder of `<owner>`'s that **another group owns**, where it is (1.3) | group = that group's gid; the owning user is not managed (root when usersync created it) | as `<groups>/<owner>`: `2775` |
 
 - Team folders carry the setgid bit, so what is created inside takes the team's
   group. Files are meant to be `0660` (`0664`/`0666` with anonymous access);
   usersync sets this through the SMB masks (section 2), not by walking the tree.
 - usersync never walks a team's tree to set permissions. Granting or revoking a
   reader, or lending a folder or taking it back, costs one mount, whatever the
-  folder holds.
+  folder holds. The one exception is 1.3: a folder given to another group is
+  walked once, when its group changes.
 
 Pinned by: `internal/fsops` (`TestViewPath`, `TestSplitViewPath`, `TestShareKeyOf`), `internal/smbconf`.
 
@@ -131,6 +133,46 @@ Pinned by: `internal/fsops` `TestReadShares`, `TestMountShareCommands`,
 `internal/reconcile` `TestShareLifecycle`, `TestShareCreate*`; `internal/roster`
 `TestShareValidation`; `internal/cmd` `TestShareRetrySchedule`.
 
+### 1.3 Folders owned by another group
+
+`folders: [{path, group}]` on group `o` makes `<groups>/<o>/<path>` the folder
+of `group` ([#54](https://github.com/lesomnus/usersync/issues/54)):
+
+- **Where:** `<groups>/<o>/<path>`, exactly, and nowhere else. Nothing is
+  mounted; the grant is the directory's own group. A consumer builds the path
+  from `roster`'s `folders` (section 3).
+- **What:** the directory is `root:<group>` with the mode `o`'s folder has,
+  setgid included. `group`'s members write it by the group bits and what is
+  made inside takes `group`'s gid; everybody who can read `o`'s folder reads
+  it by the other bits.
+- **Only on `anonymous: read`** (`2775`). Under a private folder another group
+  cannot pass the parent (that is a share, 1.2); under `anonymous: write`
+  everybody writes already. So the mode is always `2775`.
+- **Made if missing** (`ensure-folder <o>/<path>`): the folder as
+  `root:<group>`, and any missing directory on the way as `root:<o>`, each with
+  `o`'s folder mode.
+- **Handed over when its group differs:** every entry inside whose group is the
+  folder's current group gets the declared one — files, directories and links
+  themselves, never what a link points at — and the folder itself last. Entries
+  of any other group, every owning user and every mode are left as they are. The
+  walk follows no link and does not leave the filesystem the folder is on. A run
+  that stops in the middle is done again from the top by the next one; what was
+  already changed is passed over.
+- **Costs one `lstat` per run** once the folder is as declared. Only a change of
+  group walks.
+- **Blocked** (`folder-blocked`, a notice): a symbolic link, or something that
+  is not a directory, on the way or in its place. Nothing is made or handed
+  over; `watch` cycles again every minute until it is not.
+- **Ending:** removing the entry changes nothing on disk — the folder stays
+  `group`'s. Declaring `group: <o>` takes it back, by the same hand-over.
+- **Only the pod that applies the shared tree** does this. Under `--nss-only`
+  the actions are dropped; the web pod sees the result on the shared volume.
+
+Pinned by: `internal/fsops` `TestReadFolders`, `TestEnsureFolder*`,
+`TestMountFolder*` (as root, `-tags mount`); `internal/reconcile`
+`TestFolderReconcile`; `internal/roster` `TestFolderValidation`;
+`internal/executor` `TestFolderActionsRunOnTheServerOnly`.
+
 ## 2. SMB shares
 
 `shares` renders, and `shares --write` splices between markers into smb.conf:
@@ -186,6 +228,7 @@ is exactly as before (no `source`).
 | `groups[].read_all` | bool, omitted if false | a display hint that this group reads every group it reaches, and is listed in their `readers` |
 | `groups[].anonymous` | `"none"` \| `"read"` \| `"write"` | unauthenticated (web) access to the folder |
 | `groups[].shares` | `{path, to, at, until, create}[]`, **omitted** when the group lends nothing | the folders this group lends (1.2), in roster order, expired ones included. `path` is relative to this group's folder, `at` to `to`'s; the mount is `<groups>/<to>/<at>`. `until` is omitted when the share has no end; otherwise it is RFC 3339 with the server's offset, and it is the **first instant the share is over**: the roster's date is inclusive, so `until: 2027-03-31` prints `"2027-04-01T00:00:00+09:00"` on a server in Asia/Seoul. Treat the share as ended when now ≥ `until`. `create` is `true` when usersync makes a missing `path` (1.2), and **omitted** otherwise. |
+| `groups[].folders` | `{path, group}[]`, **omitted** when the group declares none | the folders of this group's that another group owns (1.3), in roster order. `path` is relative to this group's folder; `group` is the group whose members write it. |
 | `users[].name` / `uid` | string / uint32 | |
 | `users[].full_name` | string, omitted if empty | |
 | `users[].status` | `"active"` \| `"disabled"` \| `"reserved"` | |
@@ -200,13 +243,13 @@ is exactly as before (no `source`).
 | `source.issues` | `{kind, group, field, name, detail}[]` | overlay entries **not** applied. `kind` is `dangling`, `redundant` or `invalid`; `field` is `members`, `owners`, `readers` or `status`; `group` is omitted for a user entry, whose `name` is the user. `detail` is prose. |
 
 Also guaranteed: groups and users come out in roster order, and list fields are
-`[]`, never `null` — except `shares`, which is absent rather than empty. Only entries this installation manages are printed
+`[]`, never `null` — except `shares` and `folders`, which are absent rather than empty. Only entries this installation manages are printed
 (out-of-range ids are skipped with a warning on stderr).
 
 Pinned by: `internal/integration` `TestInterfaceRosterOutput`, byte for byte;
 `TestInterfaceRosterWithOverlay` and `internal/cmd` `TestRosterView*` for the
-overlay fields, `shares` (`TestRosterViewShares`) and `sso_subject`
-(`TestRosterViewSSOSubject`).
+overlay fields, `shares` (`TestRosterViewShares`), `folders`
+(`TestRosterViewFolders`) and `sso_subject` (`TestRosterViewSSOSubject`).
 
 `roster --annotated` prints the same effective roster as YAML for a person, each
 entry commented with its origin (`# git`, `# live · <by> · <at>`) and each git
@@ -215,6 +258,7 @@ comments are not an interface and must not be parsed.
 
 History of `schema`:
 
+- `2` (later, compatible): `groups[].folders` added.
 - `2` (later, compatible): `groups[].shares[].create` added.
 - `2` (later, compatible): `groups[].shares` added.
 - `2`: views are only in `<views>`; the legacy location `<groups>/<reader>/<team>`

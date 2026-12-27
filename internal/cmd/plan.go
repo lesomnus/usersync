@@ -35,7 +35,7 @@ func NewCmdPlan() *xli.Command {
 			}
 			warnSkipped(cmd, skipped)
 
-			actual, err := collectActual(ctx, c, run.Exec{}, cls, true, errW(cmd), reconcile.Shares(ro))
+			actual, err := collectActual(ctx, c, run.Exec{}, cls, true, errW(cmd), reconcile.Shares(ro), reconcile.Folders(ro))
 			if err != nil {
 				return err
 			}

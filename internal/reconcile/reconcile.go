@@ -430,7 +430,7 @@ func Reconcile(desired *roster.Roster, actual *state.State, cls *idrange.Classif
 	// --- users ---
 	for _, u := range desiredUsers {
 		u.Groups = userGroups[u.Name] // inverted from the groups' member lists
-		acts := reconcileUser(u, actual, cls, uidOwner, gidOwner)
+		acts := reconcileUser(u, actual, cls, uidOwner)
 		out = append(out, acts...)
 		// Quota rides alongside the account actions, but not when the user was
 		// refused (uid mismatch / collision): there is no account to cap. It is
@@ -482,7 +482,7 @@ func Reconcile(desired *roster.Roster, actual *state.State, cls *idrange.Classif
 	return out
 }
 
-func reconcileUser(u roster.User, actual *state.State, cls *idrange.Classifier, uidOwner, gidOwner map[uint32]string) []Action {
+func reconcileUser(u roster.User, actual *state.State, cls *idrange.Classifier, uidOwner map[uint32]string) []Action {
 	if cls.UID(u.UID) != idrange.Managed {
 		return []Action{{Kind: RefuseUser, Name: u.Name, UID: u.UID, Status: u.Status, Reason: "uid not in managed range"}}
 	}
@@ -514,9 +514,17 @@ func reconcileUser(u roster.User, actual *state.State, cls *idrange.Classifier, 
 			return []Action{{Kind: RefuseUser, Name: u.Name, UID: u.UID, Status: u.Status,
 				Reason: reasonf("uid %d already held by %q — reserve or purge it before reusing", u.UID, owner)}}
 		}
-		if owner, ok := gidOwner[u.UID]; ok && owner != u.Name {
-			return []Action{{Kind: RefuseUser, Name: u.Name, UID: u.UID, Status: u.Status,
-				Reason: reasonf("UPG gid %d already held by group %q", u.UID, owner)}}
+		// The UPG's gid is the uid, which is outside the team-group window, so
+		// its holder is looked for among EVERY scanned group: actual.Groups (and
+		// gidOwner with it) keeps the managed team groups only and can never hold
+		// this number. A group of the user's own name is the UPG itself, left by
+		// an interrupted create (the check above let it through because its gid
+		// is the uid); the create then makes no group, so nothing collides.
+		if _, upg := actual.AllGroups[u.Name]; !upg {
+			if owner, ok := groupHolding(actual.AllGroups, u.UID); ok {
+				return []Action{{Kind: RefuseUser, Name: u.Name, UID: u.UID, Status: u.Status,
+					Reason: reasonf("UPG gid %d already held by group %q", u.UID, owner)}}
+			}
 		}
 	}
 
@@ -572,6 +580,19 @@ func reconcileUser(u roster.User, actual *state.State, cls *idrange.Classifier, 
 		}
 		return out
 	}
+}
+
+// groupHolding names the group that has gid, among all scanned groups (name ->
+// gid). Where several share the number it is the first by name, so the refusal
+// reads the same on every run.
+func groupHolding(all map[string]uint32, gid uint32) (string, bool) {
+	name, found := "", false
+	for n, g := range all {
+		if g == gid && (!found || n < name) {
+			name, found = n, true
+		}
+	}
+	return name, found
 }
 
 // sameGroupSet compares two supplementary-group lists as sets (order/dup-insensitive).

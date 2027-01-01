@@ -322,7 +322,20 @@ func (ro *Roster) Validate(cls *idrange.Classifier, policy Policy) ([]Skipped, e
 		}
 	}
 
-	// --- id classification: protected => always error; out-of-scope => error/skip ---
+	// A user and a group may not share a name. The two lists are separate here
+	// but not in /etc/group: every account gets a private group of its own name
+	// (gid == uid), so a team group of that name takes the entry first, and the
+	// user is then refused at every apply until the roster changes. A reserved
+	// user has no account and no private group, so it is left out.
+	for _, u := range ro.Users {
+		if u.Status == Reserved {
+			continue
+		}
+		if g, ok := groupByName[u.Name]; ok {
+			errs = append(errs, fmt.Errorf("user %q (uid %d) and group %q (gid %d) have the same name — the user's private group (gid == uid) needs that name in /etc/group; rename one", u.Name, u.UID, g.Name, g.GID))
+		}
+	}
+
 	keptGroups := ro.Groups[:0:0]
 	for _, g := range ro.Groups {
 		switch cls.GID(g.GID) {

@@ -440,6 +440,35 @@ func TestRefuseCreateOnUPGGroupMismatch(t *testing.T) {
 	}
 }
 
+// The number side of the same guard. A group somebody made by hand with a gid
+// inside the USER window is not a managed group, so only the unfiltered scan
+// shows it; the refusal used to look among the managed groups, never matched,
+// and the create went on to fail in `groupadd -g 3001` on every run.
+func TestRefuseCreateWhenUPGGIDHeldByAnotherGroup(t *testing.T) {
+	d := &roster.Roster{Users: []roster.User{{Name: "alice", UID: 3001}}}
+	s := state.New()
+	s.AllGroups["handmade"] = 3001
+	got := Reconcile(d, s, cls())
+	if len(got) != 1 || got[0].Kind != RefuseUser {
+		t.Fatalf("UPG gid held by another group => RefuseUser, got %v", kinds(got))
+	}
+	if want := `UPG gid 3001 already held by group "handmade"`; got[0].Reason != want {
+		t.Errorf("reason = %q, want %q", got[0].Reason, want)
+	}
+}
+
+// A group with the user's name and gid == uid is the UPG an interrupted create
+// left behind. The create makes no group then, so it is not a collision.
+func TestCreateGoesOnWhenTheUPGAlreadyExists(t *testing.T) {
+	d := &roster.Roster{Users: []roster.User{{Name: "alice", UID: 3001}}}
+	s := state.New()
+	s.AllGroups["alice"] = 3001
+	got := Reconcile(d, s, cls())
+	if len(got) != 1 || got[0].Kind != CreateUser {
+		t.Fatalf("an existing UPG => CreateUser, got %v", kinds(got))
+	}
+}
+
 func TestOrphanInvalidNameSurfacedNotExeced(t *testing.T) {
 	// A scanned account with an unsafe name must still be SURFACED (report-only
 	// Notice) but must never reach an exec argument (no DisableUser).

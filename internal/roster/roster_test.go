@@ -216,6 +216,39 @@ func TestDuplicateNameRejected(t *testing.T) {
 	}
 }
 
+// A user's private group has the user's name, so a team group of the same name
+// collides with it in /etc/group: the roster used to validate, and the user was
+// then refused at every apply. A reserved user has no account, so no private
+// group either.
+func TestUserAndGroupOfOneNameRejected(t *testing.T) {
+	load := func(status string) error {
+		ro, err := Load(strings.NewReader(`groups:
+  - { name: infra, gid: 7005 }
+users:
+  - { name: infra, uid: 3010` + status + ` }
+`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = ro.Validate(testClassifier(), PolicyError)
+		return err
+	}
+	for _, status := range []string{"", ", status: disabled"} {
+		err := load(status)
+		if err == nil {
+			t.Fatalf("user and group both named infra (%q) validated", status)
+		}
+		for _, want := range []string{`user "infra" (uid 3010)`, `group "infra" (gid 7005)`} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error does not name %s: %v", want, err)
+			}
+		}
+	}
+	if err := load(", status: reserved"); err != nil {
+		t.Errorf("a reserved user has no private group, yet: %v", err)
+	}
+}
+
 func TestUndefinedMemberRejected(t *testing.T) {
 	// A group listing a member who is not a declared user is a refusal to load —
 	// the "이름이 없으면 실패" rule, symmetric to an undeclared owner.

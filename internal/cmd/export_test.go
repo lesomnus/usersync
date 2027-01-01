@@ -1,8 +1,13 @@
 package cmd
 
 import (
+	"bytes"
+	"slices"
 	"testing"
 
+	"github.com/goccy/go-yaml"
+	"github.com/lesomnus/usersync/internal/cmd/config"
+	"github.com/lesomnus/usersync/internal/reconcile"
 	"github.com/lesomnus/usersync/internal/roster"
 	"github.com/lesomnus/usersync/internal/state"
 )
@@ -112,5 +117,61 @@ func TestExportPrefersScanOverStaleReservation(t *testing.T) {
 	}
 	if u := find(t, ro, "skim"); u.UID != 3001 || u.Status == roster.Reserved {
 		t.Errorf("skim = %+v, want the scanned uid 3001 and not reserved", u)
+	}
+}
+
+// The bootstrap is scan -> export -> commit -> plan, and plan must then have
+// nothing to do. Membership is declared on the group and a user's Groups is
+// never encoded, so an export that left `members` out declared every team
+// empty: the roster loaded, and plan took each member out of their teams.
+//
+// This goes through the encoder and Load on purpose — the membership was lost
+// in the file, not in the struct.
+func TestExportRoundTripsMembership(t *testing.T) {
+	c := &config.Config{}
+	if err := c.Evaluate(); err != nil {
+		t.Fatal(err)
+	}
+	cls := c.Classifier()
+
+	// A converged system: folders and homes as apply leaves them, so membership
+	// is the only thing reconcile could find to change.
+	st := scanned()
+	st.Groups["team-a"] = state.Group{Name: "team-a", GID: 10001, FolderExists: true, FolderPerm: 0o2770, FolderGID: 10001}
+	st.Groups["team-b"] = state.Group{Name: "team-b", GID: 10002, FolderExists: true, FolderPerm: 0o2770, FolderGID: 10002}
+	st.Users["jlee"] = state.User{Name: "jlee", UID: 3002, FullName: "Jiwon Lee", Groups: []string{"team-b", "team-a"}}
+	// On leave: SMB off, and still in the team on the system.
+	st.Users["park"] = state.User{Name: "park", UID: 3004, Groups: []string{"team-b"}}
+	st.Smb["park"] = state.Smb{Name: "park", Enabled: false}
+	for n, u := range st.Users {
+		u.GID, u.HomeExists, u.HomePerm, u.HomeUID, u.HomeGID = u.UID, true, 0o700, u.UID, u.UID
+		st.Users[n] = u
+	}
+
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf, yaml.Indent(2), yaml.IndentSequence(true))
+	if err := enc.Encode(stateToRoster(st, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ro, err := roster.Load(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("the export does not load: %v\n%s", err, buf.String())
+	}
+	if _, err := ro.Validate(cls, roster.PolicyError); err != nil {
+		t.Fatalf("the export does not validate: %v\n%s", err, buf.String())
+	}
+
+	want := map[string][]string{"team-a": {"jlee", "skim"}, "team-b": {"jlee", "park"}}
+	for _, g := range ro.Groups {
+		if !slices.Equal(g.Members, want[g.Name]) {
+			t.Errorf("%s members = %v, want %v", g.Name, g.Members, want[g.Name])
+		}
+	}
+	for _, a := range reconcile.Reconcile(ro.Managed(cls), st, cls) {
+		t.Errorf("plan after export is not empty: %s %s %v", a.Kind, a.Name, a.Groups)
 	}
 }

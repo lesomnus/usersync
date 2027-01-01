@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
@@ -136,6 +137,18 @@ func stateToRoster(st *state.State, prior *roster.Roster) *roster.Roster {
 
 	ro := &roster.Roster{}
 
+	// Membership is declared on the group (`groups[].members`); a user's Groups
+	// is not encoded at all. So the scanned supplementary groups are turned
+	// round here, or the exported roster declares every team empty and the next
+	// `plan` takes everyone out of theirs. A disabled account keeps its groups
+	// on the system and is listed like any other.
+	members := map[string][]string{}
+	for _, u := range st.Users {
+		for _, gn := range u.Groups {
+			members[gn] = append(members[gn], u.Name)
+		}
+	}
+
 	for _, g := range st.Groups {
 		// Owners come from the SCAN, not from the prior roster: unlike a
 		// description, /etc/gshadow really does hold them, so exporting the
@@ -152,6 +165,7 @@ func stateToRoster(st *state.State, prior *roster.Roster) *roster.Roster {
 			GID:         g.GID,
 			Description: descs[g.Name],
 			Owners:      owners,
+			Members:     slices.Compact(slices.Sorted(slices.Values(members[g.Name]))),
 		})
 	}
 	sort.Slice(ro.Groups, func(i, j int) bool { return ro.Groups[i].Name < ro.Groups[j].Name })

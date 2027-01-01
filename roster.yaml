@@ -7,12 +7,15 @@ groups:
     gid: 10001
     description: Perception team
     owners: [skim]             # may add/remove members (POSIX: /etc/gshadow admins)
+    members: [skim, jlee]      # who is on the team; each name must be a user below
     readers: [team-a-ro]       # this group READS team-a's folder but cannot write it
-  - name: team-a-ro            # the read-only companion; members join it via users[].groups
-    gid: 10011                 #   they see team-a at <groups>/team-a-ro/team-a, read-only
+  - name: team-a-ro            # the read-only companion; people join it via its own `members`
+    gid: 10011                 #   they see team-a at <views>/team-a-ro/team-a, read-only
+                               #   (<views> is paths.views in usersync.yaml)
   - name: team-b
     gid: 10002
     description: Planning team
+    members: [jlee, park]
 
   # Public (anonymous) group example. The gid is deliberately at the TOP of the
   # team range (19999) so a public folder is obvious at a glance and never gets
@@ -27,25 +30,24 @@ groups:
 
 # Users. `name` unique; `uid` within the user range (default 3000–9999).
 # The tool creates a matching UPG (User Private Group) with gid = uid.
+# Team membership is declared on the group (`groups[].members` above), not here;
+# a user in no group's members is home-only.
 users:
   - name: skim
     uid: 3001
     full_name: Sunghyun Kim
-    groups: [team-a]           # supplementary (team) groups; omit for home-only
   - name: jlee
     uid: 3002
     full_name: Jiwon Lee
-    groups: [team-a, team-b]
   - name: ychoi
     uid: 3003
-    full_name: Yuna Choi       # no groups -> home only
+    full_name: Yuna Choi       # in no group's members -> home only
 
   # Lifecycle: omit `status` for active. Keep non-active users here (don't delete
   # the block) so their uid stays reserved and can never be handed to someone else.
   - name: park                 # on leave: SMB off, home kept, reversible
     uid: 3004
     full_name: Minjun Park
-    groups: [team-b]
     status: disabled
   - name: oldhand              # left for good: no account, but uid 3005 burned
     uid: 3005

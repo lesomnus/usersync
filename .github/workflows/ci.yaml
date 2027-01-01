@@ -18,6 +18,9 @@ on:
       - go.mod
       - go.sum
       - main.go
+      # The shipped examples; a test loads them (internal/cmd/examples_test.go).
+      - roster.yaml
+      - usersync.yaml
   pull_request:
     branches:
       - main

@@ -4,6 +4,7 @@
 paths:
   home: /research/home              # personal home root
   groups: /research/groups          # group folder root
+  views: /research/views            # read-only views; needed once any group has readers
 
 # The id window usersync manages. roster uids/gids must fall inside these.
 # The whole 3000-19999 band is reserved for this tool: a future on-prem AD must
